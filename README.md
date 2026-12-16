@@ -33,6 +33,7 @@
 - **Pause & reprise exacte :** Sauvegarde sur disque dans `.cargaison.part` avec bitmap `.cargaison.resume` pour reprendre au bloc près après une coupure.
 - **Tickets jetables & Carnet d'amis :** Partage rapide via ticket `CARG1-...`, ou ajout permanent via `Code Ami` (`CARG-AMI1-...`) avec test en ligne, notifications Windows et acceptation automatique optionnelle.
 - **Prise en main immédiate :** Guide rapide interactif en 4 étapes au premier lancement et infobulles d'aide en français sur chaque réglage.
+- **Mises à jour automatiques signées :** Vérification automatique au démarrage (ou manuellement dans *Paramètres*) depuis les Releases GitHub, avec vérification cryptographique de signature et installation en 1 clic sans repasser par le navigateur.
 
 ---
 
@@ -117,8 +118,11 @@ npm exec tsc -- --noEmit
 # Lancer l'application en développement
 npm run tauri dev
 
-# Compiler la release et générer installer\Cargaison_0.1.0_x64-setup.exe
+# Compiler la release et générer installer\Cargaison_<version>_x64-setup.exe + signature + latest.json
 .\build-installer.ps1
+
+# Publier une nouvelle version complète (synchronise les versions, teste, compile, signe, tagge et crée la Release GitHub)
+.\release.ps1 -Version "0.2.1" -Notes "Description des nouveautés"
 ```
 
 ## Licence

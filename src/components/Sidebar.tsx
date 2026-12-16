@@ -17,6 +17,7 @@ interface SidebarProps {
   activeTransfersCount: number;
   incomingOffersCount: number;
   identity: IdentityInfo | null;
+  appVersion: string;
   onOpenOnboarding: () => void;
 }
 
@@ -26,6 +27,7 @@ export function Sidebar({
   activeTransfersCount,
   incomingOffersCount,
   identity,
+  appVersion,
   onOpenOnboarding,
 }: SidebarProps) {
   const items: {
@@ -103,9 +105,16 @@ export function Sidebar({
         </button>
 
         <div className="rounded-lg bg-[#141516] border border-[#23252a] p-2.5 space-y-1">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#8a8f98]">
-            <Shield className="w-3.5 h-3.5 text-[#5e6ad2]" />
-            <span>Mon nœud P2P</span>
+          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[#8a8f98]">
+            <span className="inline-flex items-center gap-1.5">
+              <Shield className="w-3.5 h-3.5 text-[#5e6ad2]" />
+              <span>Mon nœud P2P</span>
+            </span>
+            {appVersion && (
+              <span className="font-mono-tabular text-[10px] text-[#62666d]">
+                v{appVersion}
+              </span>
+            )}
           </div>
           <div className="text-[13px] font-medium text-[#f7f8f8] truncate">
             {identity?.display_name ?? "Chargement…"}

@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { api } from "./api";
 import { ONBOARDING_STORAGE_KEY, OnboardingModal } from "./components/OnboardingModal";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateBanner, type UpdateProgress } from "./components/UpdateBanner";
 import type {
   AppConfig,
   FriendEntry,
@@ -27,6 +31,7 @@ interface Toast {
 
 export function App() {
   const [tab, setTab] = useState<NavTab>("send");
+  const [appVersion, setAppVersion] = useState<string>("");
   const [identity, setIdentity] = useState<IdentityInfo | null>(null);
   const [nodeStatus, setNodeStatus] = useState<NodeStatus | null>(null);
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -44,6 +49,13 @@ export function App() {
     }
   });
 
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
+  const autoCheckedRef = useRef(false);
+
   const notify = useCallback((message: string, isError = false) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, message, isError }]);
@@ -51,6 +63,70 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
   }, []);
+
+  const checkForUpdates = useCallback(
+    async (silent: boolean) => {
+      setCheckingUpdate(true);
+      if (!silent) {
+        setUpdateStatusMsg("Recherche de mise à jour sur GitHub…");
+      }
+      try {
+        const update = await check();
+        if (update) {
+          setAvailableUpdate((prev) => {
+            if (prev && prev.rid !== update.rid) {
+              prev.close().catch(() => {});
+            }
+            return update;
+          });
+          setDismissedUpdate(false);
+          setUpdateStatusMsg(`Nouvelle version v${update.version} disponible.`);
+          if (!silent) {
+            notify(`Nouvelle version v${update.version} disponible !`);
+          }
+        } else {
+          setAvailableUpdate(null);
+          setUpdateStatusMsg("Ton application est à jour.");
+          if (!silent) {
+            notify("Cargaison est déjà à jour.");
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          const msg = `Impossible de vérifier les mises à jour : ${String(err)}`;
+          setUpdateStatusMsg(msg);
+          notify(msg, true);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [notify]
+  );
+
+  const installAvailableUpdate = useCallback(async () => {
+    if (!availableUpdate) return;
+    let total: number | null = null;
+    let downloaded = 0;
+    setUpdateProgress({ phase: "downloading", downloaded: 0, total: null });
+    try {
+      await availableUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? null;
+          setUpdateProgress({ phase: "downloading", downloaded: 0, total });
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setUpdateProgress({ phase: "downloading", downloaded, total });
+        } else if (event.event === "Finished") {
+          setUpdateProgress({ phase: "installing", downloaded, total });
+        }
+      });
+      await relaunch();
+    } catch (err) {
+      setUpdateProgress(null);
+      notify(`Échec de la mise à jour : ${String(err)}`, true);
+    }
+  }, [availableUpdate, notify]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -76,6 +152,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
     refreshAll();
     const retry = setTimeout(refreshAll, 500);
 
@@ -117,6 +194,16 @@ export function App() {
     };
   }, [refreshAll, notify]);
 
+  useEffect(() => {
+    if (!config || autoCheckedRef.current) return;
+    autoCheckedRef.current = true;
+    if (!config.auto_check_updates) return;
+    const t = setTimeout(() => {
+      checkForUpdates(true);
+    }, 2500);
+    return () => clearTimeout(t);
+  }, [config, checkForUpdates]);
+
   const activeTransfersCount = transfers.filter((t) =>
     ["transferring", "connecting", "verifying", "waiting_peer", "waiting_accept"].includes(
       t.status
@@ -127,6 +214,15 @@ export function App() {
     <div className="h-screen w-screen flex flex-col bg-[#010102] text-[#f7f8f8] overflow-hidden">
       <TitleBar nodeStatus={nodeStatus} />
 
+      {availableUpdate && !dismissedUpdate && (
+        <UpdateBanner
+          update={availableUpdate}
+          progress={updateProgress}
+          onInstall={installAvailableUpdate}
+          onDismiss={() => setDismissedUpdate(true)}
+        />
+      )}
+
       <div className="flex-1 flex min-h-0">
         <Sidebar
           activeTab={tab}
@@ -134,6 +230,7 @@ export function App() {
           activeTransfersCount={activeTransfersCount}
           incomingOffersCount={incomingOffers.length}
           identity={identity}
+          appVersion={appVersion}
           onOpenOnboarding={() => setShowOnboarding(true)}
         />
 
@@ -185,6 +282,13 @@ export function App() {
             <SettingsView
               config={config}
               identity={identity}
+              appVersion={appVersion}
+              availableUpdate={availableUpdate}
+              checkingUpdate={checkingUpdate}
+              updateProgress={updateProgress}
+              updateStatusMsg={updateStatusMsg}
+              onCheckUpdates={() => checkForUpdates(false)}
+              onInstallUpdate={installAvailableUpdate}
               onConfigSaved={(saved) => {
                 setConfig(saved);
                 api.getIdentity().then(setIdentity).catch(() => {});
@@ -208,7 +312,6 @@ export function App() {
         />
       )}
 
-      {/* Toast stack */}
       {toasts.length > 0 && (
         <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm pointer-events-none">
           {toasts.map((t) => (

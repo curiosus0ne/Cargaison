@@ -11,6 +11,10 @@ use crate::error::Result;
 
 const MAX_HISTORY: usize = 200;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub display_name: String,
@@ -18,6 +22,8 @@ pub struct AppConfig {
     pub parallel_streams: u8,
     pub enable_mdns: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -35,6 +41,7 @@ impl Default for AppConfig {
             parallel_streams: 8,
             enable_mdns: true,
             minimize_to_tray: true,
+            auto_check_updates: true,
         }
     }
 }

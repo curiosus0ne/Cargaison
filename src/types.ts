@@ -35,6 +35,7 @@ export interface AppConfig {
   parallel_streams: number;
   enable_mdns: boolean;
   minimize_to_tray: boolean;
+  auto_check_updates: boolean;
 }
 
 export interface LocalPathSummary {

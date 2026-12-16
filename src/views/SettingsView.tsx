@@ -1,13 +1,22 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { BookOpen, FolderOpen, Save, ShieldCheck } from "lucide-react";
+import { BookOpen, Download, FolderOpen, RefreshCw, Save, ShieldCheck } from "lucide-react";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { api } from "../api";
 import { InfoTooltip } from "../components/InfoTooltip";
+import type { UpdateProgress } from "../components/UpdateBanner";
 import type { AppConfig, IdentityInfo } from "../types";
 
 interface SettingsViewProps {
   config: AppConfig | null;
   identity: IdentityInfo | null;
+  appVersion: string;
+  availableUpdate: Update | null;
+  checkingUpdate: boolean;
+  updateProgress: UpdateProgress | null;
+  updateStatusMsg: string | null;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
   onConfigSaved: (cfg: AppConfig) => void;
   onOpenOnboarding: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -16,6 +25,13 @@ interface SettingsViewProps {
 export function SettingsView({
   config,
   identity,
+  appVersion,
+  availableUpdate,
+  checkingUpdate,
+  updateProgress,
+  updateStatusMsg,
+  onCheckUpdates,
+  onInstallUpdate,
   onConfigSaved,
   onOpenOnboarding,
   onNotify,
@@ -203,6 +219,80 @@ export function SettingsView({
               }
               className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
             />
+          </div>
+
+          <div className="border-t border-[#23252a] pt-3 flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#f7f8f8]">
+                <span>Vérifier automatiquement les mises à jour</span>
+                <InfoTooltip
+                  side="top"
+                  title="Mises à jour automatiques signées"
+                  content="Au lancement, Cargaison interroge les Releases GitHub officielles du projet. Lorsqu'une nouvelle version signée est publiée, tu peux la télécharger et l'installer en 1 clic directement dans l'application, sans repasser par le navigateur."
+                />
+              </div>
+              <div className="text-[11px] text-[#8a8f98]">
+                Téléchargement et installation directe depuis les Releases GitHub.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="Vérifier automatiquement les mises à jour"
+              checked={draft.auto_check_updates}
+              onChange={(e) =>
+                setDraft({ ...draft, auto_check_updates: e.target.checked })
+              }
+              className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
+            />
+          </div>
+        </div>
+
+        {/* Auto-Update Status & Action Card */}
+        <div className="rounded-xl bg-[#0f1011] border border-[#23252a] p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-2 text-[13px] font-medium text-[#f7f8f8]">
+              <span>Version de l'application</span>
+              <span className="rounded-full bg-[#18191a] border border-[#34343a] px-2 py-0.5 text-[11px] font-mono-tabular text-[#828fff]">
+                v{appVersion || "0.2.0"}
+              </span>
+            </div>
+            <div className="text-[12px] text-[#8a8f98]">
+              {updateProgress
+                ? updateProgress.phase === "installing"
+                  ? "Installation et redémarrage en cours…"
+                  : "Téléchargement de la mise à jour en cours…"
+                : availableUpdate
+                  ? `Nouvelle version v${availableUpdate.version} prête à installer.`
+                  : updateStatusMsg ?? "Vérification automatique via GitHub Releases."}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {availableUpdate ? (
+              <button
+                type="button"
+                disabled={Boolean(updateProgress)}
+                onClick={onInstallUpdate}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#27a644] hover:bg-[#2eb84d] disabled:opacity-50 px-3 py-1.5 text-[12px] font-medium text-white cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Installer v{availableUpdate.version}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={onCheckUpdates}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#18191a] hover:bg-[#191a1b] border border-[#34343a] disabled:opacity-50 px-3 py-1.5 text-[12px] font-medium text-[#f7f8f8] cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-[#828fff] ${checkingUpdate ? "animate-spin" : ""}`}
+                />
+                <span>
+                  {checkingUpdate ? "Recherche…" : "Vérifier les mises à jour"}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
