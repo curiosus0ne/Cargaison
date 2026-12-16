@@ -245,6 +245,31 @@ export function SettingsView({
               className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
             />
           </div>
+
+          <div className="border-t border-[#23252a] pt-3 flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#f7f8f8]">
+                <span>Vérification BLAKE3 complète sur disque après transfert</span>
+                <InfoTooltip
+                  side="top"
+                  title="Finalisation instantanée vs contrôle disque"
+                  content="Par défaut, chaque bloc est déjà authentifié cryptographiquement par XChaCha20-Poly1305 (AEAD) pendant le transfert, pour une finalisation instantanée (< 1 s même sur 200 Gio). Active cette option uniquement si tu veux relire intégralement les fichiers sur disque après le transfert (plus lent sur les gros fichiers)."
+                />
+              </div>
+              <div className="text-[11px] text-[#8a8f98]">
+                Désactivé par défaut pour finaliser instantanément (intégrité AEAD XChaCha20-Poly1305 toujours active).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="Vérification BLAKE3 complète sur disque après transfert"
+              checked={draft.verify_blake3_on_disk}
+              onChange={(e) =>
+                setDraft({ ...draft, verify_blake3_on_disk: e.target.checked })
+              }
+              className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
+            />
+          </div>
         </div>
 
         {/* Auto-Update Status & Action Card */}

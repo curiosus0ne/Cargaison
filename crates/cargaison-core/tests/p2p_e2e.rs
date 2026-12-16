@@ -767,3 +767,53 @@ async fn test_duplicate_transfer_supersedes_old_and_cancel_removes() {
     node_b.shutdown().await;
     node_c.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_opt_in_blake3_disk_verification_v2() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let mut cfg_b = node_b.get_config().await;
+    cfg_b.verify_blake3_on_disk = true;
+    node_b.update_config(cfg_b).await.unwrap();
+
+    let src_file = src_dir.path().join("blake3_opt_in.bin");
+    let mut raw = vec![0u8; 3 * 1024 * 1024 + 77];
+    rand::thread_rng().fill_bytes(&mut raw);
+    std::fs::write(&src_file, &raw).unwrap();
+
+    let offer = node_a
+        .create_ticket_offer(vec![src_file], None, false)
+        .await
+        .unwrap();
+
+    let recv_id = node_b
+        .receive_from_ticket(offer.ticket.clone(), Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("blake3_opt_in.bin")).unwrap(),
+        raw
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub verify_blake3_on_disk: bool,
 }
 
 impl Default for AppConfig {
@@ -42,6 +44,7 @@ impl Default for AppConfig {
             enable_mdns: true,
             minimize_to_tray: true,
             auto_check_updates: true,
+            verify_blake3_on_disk: false,
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::manifest::TransferManifest;
 
 pub const CARGAISON_ALPN: &[u8] = b"/cargaison/transfer/1";
 pub const CARGAISON_ALPN_V2: &[u8] = b"/cargaison/transfer/2";
+pub const CARGAISON_ALPN_V3: &[u8] = b"/cargaison/transfer/3";
 const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHUNK_CIPHERTEXT_BYTES: usize = 16 * 1024 * 1024;
 pub const STREAM_END_SENTINEL: u32 = u32::MAX;

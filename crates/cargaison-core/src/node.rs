@@ -19,7 +19,9 @@ use crate::crypto::{
 };
 use crate::error::{CargaisonError, Result};
 use crate::manifest::build_manifest;
-use crate::protocol::{read_control, write_control, ControlMsg, CARGAISON_ALPN, CARGAISON_ALPN_V2};
+use crate::protocol::{
+    read_control, write_control, ControlMsg, CARGAISON_ALPN, CARGAISON_ALPN_V2, CARGAISON_ALPN_V3,
+};
 use crate::store::{
     unix_now, AppConfig, AppStore, FriendEntry, HistoryRecord, IncomingFriendRequest,
     TransferDirection,
@@ -116,7 +118,7 @@ fn high_throughput_quic_config() -> QuicTransportConfig {
         .max_concurrent_bidi_streams(VarInt::from_u32(32))
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(
-            Duration::from_secs(120)
+            Duration::from_secs(300)
                 .try_into()
                 .expect("valid idle timeout"),
         ))
@@ -149,7 +151,11 @@ impl CargaisonNode {
         let endpoint = if local_only {
             Endpoint::builder(presets::Minimal)
                 .secret_key(secret_key)
-                .alpns(vec![CARGAISON_ALPN_V2.to_vec(), CARGAISON_ALPN.to_vec()])
+                .alpns(vec![
+                    CARGAISON_ALPN_V3.to_vec(),
+                    CARGAISON_ALPN_V2.to_vec(),
+                    CARGAISON_ALPN.to_vec(),
+                ])
                 .transport_config(high_throughput_quic_config())
                 .bind()
                 .await
@@ -157,7 +163,11 @@ impl CargaisonNode {
         } else {
             let ep = Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
-                .alpns(vec![CARGAISON_ALPN_V2.to_vec(), CARGAISON_ALPN.to_vec()])
+                .alpns(vec![
+                    CARGAISON_ALPN_V3.to_vec(),
+                    CARGAISON_ALPN_V2.to_vec(),
+                    CARGAISON_ALPN.to_vec(),
+                ])
                 .transport_config(high_throughput_quic_config())
                 .bind()
                 .await
@@ -186,6 +196,7 @@ impl CargaisonNode {
             inner: inner.clone(),
         };
         let router = Router::builder(endpoint)
+            .accept(CARGAISON_ALPN_V3, handler.clone())
             .accept(CARGAISON_ALPN_V2, handler.clone())
             .accept(CARGAISON_ALPN, handler)
             .spawn();
@@ -1347,7 +1358,7 @@ async fn cache_peer_addr_from_conn(
 async fn deliver_friend_request_once(inner: Arc<NodeInner>, addr: EndpointAddr) -> Result<()> {
     let conn = tokio::time::timeout(
         Duration::from_secs(8),
-        connect_with_alpn_fallback(&inner.endpoint, addr.clone(), &CancellationToken::new()),
+        connect_with_alpn_fallback(&inner.endpoint, addr.clone(), false, &CancellationToken::new()),
     )
     .await
     .map_err(|_| {
@@ -1405,7 +1416,7 @@ async fn deliver_friend_request_once(inner: Arc<NodeInner>, addr: EndpointAddr) 
 async fn deliver_friend_request_accepted(inner: Arc<NodeInner>, addr: EndpointAddr) {
     let Ok(Ok(conn)) = tokio::time::timeout(
         Duration::from_secs(8),
-        connect_with_alpn_fallback(&inner.endpoint, addr, &CancellationToken::new()),
+        connect_with_alpn_fallback(&inner.endpoint, addr, false, &CancellationToken::new()),
     )
     .await
     else {
@@ -2064,44 +2075,51 @@ async fn execute_ticket_receive_with_options(
 async fn connect_with_alpn_fallback(
     endpoint: &Endpoint,
     addr: EndpointAddr,
+    prefer_blake3: bool,
     cancel: &CancellationToken,
 ) -> Result<Connection> {
-    let start = Instant::now();
-    let v2_res = tokio::select! {
-        _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
-        res = endpoint.connect(addr.clone(), CARGAISON_ALPN_V2) => res,
+    let alpns: &[&[u8]] = if prefer_blake3 {
+        &[CARGAISON_ALPN_V2, CARGAISON_ALPN]
+    } else {
+        &[CARGAISON_ALPN_V3, CARGAISON_ALPN_V2, CARGAISON_ALPN]
     };
 
-    match v2_res {
-        Ok(conn) => Ok(conn),
-        Err(err) => {
-            if cancel.is_cancelled() {
-                return Err(CargaisonError::Cancelled);
-            }
-            let elapsed = start.elapsed();
-            let err_str = err.to_string();
-            let lower = err_str.to_lowercase();
-            let looks_like_alpn_mismatch = elapsed < Duration::from_secs(4)
-                || lower.contains("alpn")
-                || lower.contains("application")
-                || lower.contains("protocol")
-                || lower.contains("closed")
-                || lower.contains("rejected")
-                || lower.contains("crypto")
-                || lower.contains("handshake");
+    for (idx, alpn) in alpns.iter().enumerate() {
+        let start = Instant::now();
+        let res = tokio::select! {
+            _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
+            res = endpoint.connect(addr.clone(), alpn) => res,
+        };
 
-            if looks_like_alpn_mismatch {
-                tokio::select! {
-                    _ = cancel.cancelled() => Err(CargaisonError::Cancelled),
-                    res = endpoint.connect(addr, CARGAISON_ALPN) => {
-                        res.map_err(|e| CargaisonError::Network(e.to_string()))
-                    }
+        match res {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
                 }
-            } else {
-                Err(CargaisonError::Network(err_str))
+                let err_str = err.to_string();
+                let has_next = idx + 1 < alpns.len();
+                if !has_next {
+                    return Err(CargaisonError::Network(err_str));
+                }
+                let elapsed = start.elapsed();
+                let lower = err_str.to_lowercase();
+                let looks_like_alpn_mismatch = elapsed < Duration::from_secs(4)
+                    || lower.contains("alpn")
+                    || lower.contains("application")
+                    || lower.contains("protocol")
+                    || lower.contains("closed")
+                    || lower.contains("rejected")
+                    || lower.contains("crypto")
+                    || lower.contains("handshake");
+                if !looks_like_alpn_mismatch {
+                    return Err(CargaisonError::Network(err_str));
+                }
             }
         }
     }
+
+    Err(CargaisonError::Network("Échec de connexion QUIC".into()))
 }
 
 async fn execute_ticket_receive_once(
@@ -2112,8 +2130,14 @@ async fn execute_ticket_receive_once(
     cancel_token: CancellationToken,
     cancel_reason: Arc<AtomicU8>,
 ) -> Result<Option<PathBuf>> {
-    let conn = connect_with_alpn_fallback(&inner.endpoint, ticket.endpoint_addr.clone(), &cancel_token)
-        .await?;
+    let prefer_blake3 = inner.config.read().await.verify_blake3_on_disk;
+    let conn = connect_with_alpn_fallback(
+        &inner.endpoint,
+        ticket.endpoint_addr.clone(),
+        prefer_blake3,
+        &cancel_token,
+    )
+    .await?;
 
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -2234,7 +2258,8 @@ async fn execute_friend_send(
     source_paths: Vec<PathBuf>,
     cancel_token: CancellationToken,
 ) -> Result<()> {
-    let conn = connect_with_alpn_fallback(&inner.endpoint, addr, &cancel_token).await?;
+    let prefer_blake3 = inner.config.read().await.verify_blake3_on_disk;
+    let conn = connect_with_alpn_fallback(&inner.endpoint, addr, prefer_blake3, &cancel_token).await?;
 
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()

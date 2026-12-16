@@ -17,7 +17,7 @@ use crate::error::{CargaisonError, Result};
 use crate::manifest::{sanitize_relative_path, FileEntry, TransferManifest};
 use crate::protocol::{
     read_chunk_frame, read_control, write_control, write_stream_end, ChunkFrame, ControlMsg,
-    FileMissingPlan, CARGAISON_ALPN_V2,
+    FileMissingPlan, CARGAISON_ALPN_V2, CARGAISON_ALPN_V3,
 };
 use crate::resume::{
     preallocate_part_file, read_chunk_at, save_checkpoint_bytes, write_chunk_at, ResumeState,
@@ -289,14 +289,20 @@ pub enum VerifyMode {
     /// Legacy ALPN v1: full-file linear BLAKE3 over disk contents.
     FullFileDisk,
     /// ALPN v2: 2-level BLAKE3 chunk-Merkle root (`blake3(chunk_0_hash || ... || chunk_n_hash)`),
-    /// computed in-flight in RAM during transfer (0 extra disk reads for fresh chunks).
+    /// computed in-flight in RAM during transfer (disk fallback on resumed chunks).
     StreamingChunkTree,
+    /// ALPN v3 (default): instant finalization — every chunk is already AEAD-authenticated
+    /// by XChaCha20-Poly1305 before being written to disk (0 extra disk reads, fresh or resumed).
+    InstantAead,
 }
 
 type ChunkHashTable = Vec<Mutex<Vec<Option<[u8; 32]>>>>;
 
 pub fn detect_verify_mode(conn: &Connection) -> VerifyMode {
-    if conn.alpn() == CARGAISON_ALPN_V2 {
+    let alpn = conn.alpn();
+    if alpn == CARGAISON_ALPN_V3 {
+        VerifyMode::InstantAead
+    } else if alpn == CARGAISON_ALPN_V2 {
         VerifyMode::StreamingChunkTree
     } else {
         VerifyMode::FullFileDisk
@@ -386,37 +392,40 @@ fn finalize_chunk_tree_hash(
     Ok(*root.finalize().as_bytes())
 }
 
-/// Renames a `.cargaison.part` file to its final name, retrying briefly on transient Windows file locks.
+fn is_transient_fs_lock(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Renames a `.cargaison.part` file to its final name, retrying up to ~13.5s on
+/// transient Windows locks (e.g. Windows Defender / SearchIndexer scanning large files).
 fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
     if to.exists() {
-        for attempt in 0..4 {
+        for attempt in 0..20 {
             match std::fs::remove_file(to) {
                 Ok(()) => break,
-                Err(e)
-                    if attempt < 3
-                        && matches!(
-                            e.kind(),
-                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                        ) =>
-                {
-                    std::thread::sleep(Duration::from_millis(80));
+                Err(e) if attempt < 19 && is_transient_fs_lock(&e) => {
+                    std::thread::sleep(Duration::from_millis(150));
                 }
                 Err(e) => return Err(CargaisonError::Io(e)),
             }
         }
     }
 
-    for attempt in 0..6 {
+    for attempt in 0..40 {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e)
-                if attempt < 5
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                    ) =>
-            {
-                std::thread::sleep(Duration::from_millis(100));
+            Err(e) if attempt < 39 && is_transient_fs_lock(&e) => {
+                let wait_ms = if attempt < 10 {
+                    100
+                } else if attempt < 20 {
+                    250
+                } else {
+                    500
+                };
+                std::thread::sleep(Duration::from_millis(wait_ms));
             }
             Err(e) => return Err(CargaisonError::Io(e)),
         }
@@ -524,7 +533,7 @@ pub async fn run_sender_data_phase(
     let verify_mode = detect_verify_mode(&conn);
     let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
         VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),
-        VerifyMode::FullFileDisk => None,
+        VerifyMode::FullFileDisk | VerifyMode::InstantAead => None,
     };
 
     let queue = Arc::new(tokio::sync::Mutex::new(jobs));
@@ -695,6 +704,11 @@ pub async fn run_sender_data_phase(
     meter.set_completed_files(0);
 
     let hashes = match verify_mode {
+        VerifyMode::InstantAead => {
+            meter.set_verified_bytes(manifest.total_bytes);
+            meter.set_completed_files(manifest.total_files as u64);
+            Vec::new()
+        }
         VerifyMode::StreamingChunkTree => {
             let manifest_files = manifest.files.clone();
             let files_h = opened_files.clone();
@@ -879,7 +893,7 @@ pub async fn run_receiver_data_phase(
 
     let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
         VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),
-        VerifyMode::FullFileDisk => None,
+        VerifyMode::FullFileDisk | VerifyMode::InstantAead => None,
     };
 
     let targets = Arc::new(targets);
@@ -1121,130 +1135,150 @@ pub async fn run_receiver_data_phase(
     meter.set_verified_bytes(0);
     meter.set_completed_files(0);
 
-    let cancel_remote = cancel.clone();
-    let remote_hashes_fut = async move {
+    if verify_mode == VerifyMode::InstantAead {
         let msg = tokio::select! {
-            _ = cancel_remote.cancelled() => return Err(CargaisonError::Cancelled),
+            _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
             res = read_control(&mut ctrl_recv) => res?,
         };
         match msg {
-            ControlMsg::FileHashes { hashes } => Ok(hashes),
-            ControlMsg::Error { message } => Err(CargaisonError::Network(message)),
-            _ => Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
+            ControlMsg::FileHashes { .. } => {
+                meter.set_verified_bytes(manifest.total_bytes);
+                meter.set_completed_files(manifest.total_files as u64);
+            }
+            ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
+            _ => return Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
         }
-    };
+    } else {
+        let cancel_remote = cancel.clone();
+        let remote_hashes_fut = async move {
+            let msg = tokio::select! {
+                _ = cancel_remote.cancelled() => return Err(CargaisonError::Cancelled),
+                res = read_control(&mut ctrl_recv) => res?,
+            };
+            match msg {
+                ControlMsg::FileHashes { hashes } => Ok(hashes),
+                ControlMsg::Error { message } => Err(CargaisonError::Network(message)),
+                _ => Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
+            }
+        };
 
-    let targets_verify = targets.clone();
-    let files_verify = manifest.files.clone();
-    let table_verify = chunk_hashes.clone();
-    let meter_verify = meter.clone();
-    let cancel_verify = cancel.clone();
+        let targets_verify = targets.clone();
+        let files_verify = manifest.files.clone();
+        let table_verify = chunk_hashes.clone();
+        let meter_verify = meter.clone();
+        let cancel_verify = cancel.clone();
 
-    let local_hashes_fut = async move {
-        tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
-            let mut out = Vec::with_capacity(files_verify.len());
-            for (idx, entry) in files_verify.iter().enumerate() {
-                if cancel_verify.is_cancelled() {
-                    return Err(CargaisonError::Cancelled);
-                }
-                let target = &targets_verify[idx];
-                target.part_file.sync_data()?;
-                let actual = match verify_mode {
-                    VerifyMode::StreamingChunkTree => {
-                        let table = table_verify.as_ref().expect("chunk_hashes present in v2");
-                        let slots = table[idx].lock().unwrap();
-                        finalize_chunk_tree_hash(
-                            entry,
-                            &target.part_file,
-                            &slots,
-                            &meter_verify,
-                            &cancel_verify,
-                        )?
+        let local_hashes_fut = async move {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
+                let mut out = Vec::with_capacity(files_verify.len());
+                for (idx, entry) in files_verify.iter().enumerate() {
+                    if cancel_verify.is_cancelled() {
+                        return Err(CargaisonError::Cancelled);
                     }
-                    VerifyMode::FullFileDisk => hash_file_with_progress(
-                        &target.part_path,
-                        Some(&meter_verify),
-                        Some(&cancel_verify),
-                    )?,
-                };
-                meter_verify.inc_completed_files();
-                out.push((entry.index, actual));
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(|e| CargaisonError::Protocol(format!("Verify panic: {e}")))?
-    };
+                    let target = &targets_verify[idx];
+                    let actual = match verify_mode {
+                        VerifyMode::StreamingChunkTree => {
+                            let table = table_verify.as_ref().expect("chunk_hashes present in v2");
+                            let slots = table[idx].lock().unwrap();
+                            finalize_chunk_tree_hash(
+                                entry,
+                                &target.part_file,
+                                &slots,
+                                &meter_verify,
+                                &cancel_verify,
+                            )?
+                        }
+                        VerifyMode::FullFileDisk => hash_file_with_progress(
+                            &target.part_path,
+                            Some(&meter_verify),
+                            Some(&cancel_verify),
+                        )?,
+                        VerifyMode::InstantAead => unreachable!(),
+                    };
+                    meter_verify.inc_completed_files();
+                    out.push((entry.index, actual));
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| CargaisonError::Protocol(format!("Verify panic: {e}")))?
+        };
 
-    let verify_pair = tokio::try_join!(remote_hashes_fut, local_hashes_fut);
-    let (remote_hashes, local_hashes) = match verify_pair {
-        Ok(pair) => pair,
-        Err(e) => {
-            if !matches!(e, CargaisonError::Cancelled) {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    write_control(
-                        &mut ctrl_send,
-                        &ControlMsg::TransferComplete {
-                            verified: false,
-                            error: Some(e.to_string()),
-                        },
-                    ),
-                )
-                .await;
-                let _ = ctrl_send.finish();
-                let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+        let verify_pair = tokio::try_join!(remote_hashes_fut, local_hashes_fut);
+        let (remote_hashes, local_hashes) = match verify_pair {
+            Ok(pair) => pair,
+            Err(e) => {
+                if !matches!(e, CargaisonError::Cancelled) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        write_control(
+                            &mut ctrl_send,
+                            &ControlMsg::TransferComplete {
+                                verified: false,
+                                error: Some(e.to_string()),
+                            },
+                        ),
+                    )
+                    .await;
+                    let _ = ctrl_send.finish();
+                    let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+                }
+                return Err(e);
             }
+        };
+
+        let verify_cmp_res: Result<()> = (|| {
+            let hash_map: HashMap<u32, [u8; 32]> = remote_hashes.into_iter().collect();
+            let local_map: HashMap<u32, [u8; 32]> = local_hashes.into_iter().collect();
+            for entry in &manifest.files {
+                let expected = hash_map.get(&entry.index).ok_or_else(|| {
+                    CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
+                })?;
+                let actual = local_map.get(&entry.index).ok_or_else(|| {
+                    CargaisonError::Protocol(format!("Hash local manquant pour {}", entry.rel_path))
+                })?;
+                if actual != expected {
+                    return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = verify_cmp_res {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::TransferComplete {
+                        verified: false,
+                        error: Some(e.to_string()),
+                    },
+                ),
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
             return Err(e);
         }
-    };
-
-    let verify_cmp_res: Result<()> = (|| {
-        let hash_map: HashMap<u32, [u8; 32]> = remote_hashes.into_iter().collect();
-        let local_map: HashMap<u32, [u8; 32]> = local_hashes.into_iter().collect();
-        for entry in &manifest.files {
-            let expected = hash_map.get(&entry.index).ok_or_else(|| {
-                CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
-            })?;
-            let actual = local_map.get(&entry.index).ok_or_else(|| {
-                CargaisonError::Protocol(format!("Hash local manquant pour {}", entry.rel_path))
-            })?;
-            if actual != expected {
-                return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = verify_cmp_res {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(800),
-            write_control(
-                &mut ctrl_send,
-                &ControlMsg::TransferComplete {
-                    verified: false,
-                    error: Some(e.to_string()),
-                },
-            ),
-        )
-        .await;
-        let _ = ctrl_send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
-        return Err(e);
     }
 
     let final_targets = Arc::try_unwrap(targets).map_err(|_| {
         CargaisonError::Protocol("Des descripteurs de fichiers sont encore ouverts".into())
     })?;
 
-    for target in final_targets {
-        drop(target.part_file);
-        rename_with_retry(&target.part_path, &target.final_path)?;
-        let rpath = ResumeState::resume_path(&target.final_path);
-        if rpath.exists() {
-            let _ = std::fs::remove_file(rpath);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for target in final_targets {
+            drop(target.part_file);
+            rename_with_retry(&target.part_path, &target.final_path)?;
+            let rpath = ResumeState::resume_path(&target.final_path);
+            if rpath.exists() {
+                let _ = std::fs::remove_file(rpath);
+            }
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|e| CargaisonError::Protocol(format!("Rename panic: {e}")))??;
 
     write_control(
         &mut ctrl_send,

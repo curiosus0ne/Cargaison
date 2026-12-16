@@ -210,6 +210,13 @@ impl ResumeState {
     }
 }
 
+fn is_transient_fs_lock(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
 pub fn save_checkpoint_bytes(final_path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let rpath = ResumeState::resume_path(final_path);
     let mut tmp = rpath.as_os_str().to_os_string();
@@ -223,17 +230,11 @@ pub fn save_checkpoint_bytes(final_path: &Path, bytes: &[u8], sync: bool) -> Res
     }
     drop(f);
 
-    for attempt in 0..5 {
+    for attempt in 0..8 {
         match std::fs::rename(&tmp_path, &rpath) {
             Ok(()) => return Ok(()),
-            Err(e)
-                if attempt < 4
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                    ) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            Err(e) if attempt < 7 && is_transient_fs_lock(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => return Err(CargaisonError::Io(e)),
         }

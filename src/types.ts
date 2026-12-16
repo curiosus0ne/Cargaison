@@ -36,6 +36,7 @@ export interface AppConfig {
   enable_mdns: boolean;
   minimize_to_tray: boolean;
   auto_check_updates: boolean;
+  verify_blake3_on_disk: boolean;
 }
 
 export interface LocalPathSummary {

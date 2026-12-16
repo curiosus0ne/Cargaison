@@ -28,7 +28,7 @@ const STATUS_LABEL: Record<TransferStatus, string> = {
   waiting_accept: "En attente d'acceptation",
   connecting: "Connexion QUIC…",
   transferring: "Transfert actif",
-  verifying: "Vérification BLAKE3…",
+  verifying: "Finalisation…",
   paused: "En pause",
   completed: "Terminé",
   failed: "Échec",
@@ -141,7 +141,7 @@ export function TransfersView({
           Transferts & Débits
         </h1>
         <p className="text-[13px] text-[#8a8f98] mt-0.5">
-          Supervision en temps réel, reprise instantanée et vérification d'intégrité BLAKE3.
+          Supervision en temps réel, reprise automatique et chiffrement authentifié XChaCha20-Poly1305.
         </p>
       </div>
 
@@ -326,14 +326,12 @@ export function TransfersView({
                       {isVerifying ? (
                         <>
                           <span className="text-[#828fff]">
-                            Vérification BLAKE3 : {formatBytes(t.verified_bytes)} /{" "}
-                            {formatBytes(t.total_bytes)} ({verifyPct}%)
+                            {t.total_bytes > 0 && t.verified_bytes >= t.total_bytes
+                              ? "Finalisation des fichiers…"
+                              : `Vérification BLAKE3 : ${formatBytes(t.verified_bytes)} / ${formatBytes(t.total_bytes)} (${verifyPct}%)`}
                           </span>
                           <span className="text-[#d0d6e0]">
                             {t.completed_files}/{t.total_files} fichier(s)
-                            {t.total_bytes > 0 && t.verified_bytes >= t.total_bytes
-                              ? " · Finalisation…"
-                              : ""}
                           </span>
                         </>
                       ) : (
@@ -365,7 +363,7 @@ export function TransfersView({
                       {t.verified_blake3 && (
                         <span className="inline-flex items-center gap-1 rounded bg-[#27a644]/10 border border-[#27a644]/30 px-2 py-0.5 text-[11px] text-[#27a644]">
                           <CheckCircle2 className="w-3 h-3" />
-                          <span>BLAKE3 OK</span>
+                          <span>Intégrité OK</span>
                         </span>
                       )}
                     </div>
