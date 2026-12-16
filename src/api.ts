@@ -42,6 +42,8 @@ export const api = {
   listTransfers: () => invoke<TransferSnapshot[]>("list_transfers"),
   listHistory: () => invoke<HistoryRecord[]>("list_history"),
   clearHistory: () => invoke<void>("clear_history"),
+  removeHistoryItem: (id: string, finishedAtUnix: number) =>
+    invoke<HistoryRecord[]>("remove_history_item", { id, finishedAtUnix }),
   listFriends: () => invoke<FriendEntry[]>("list_friends"),
   addFriend: (friendCode: string, alias: string | null) =>
     invoke<FriendEntry[]>("add_friend", { friendCode, alias }),

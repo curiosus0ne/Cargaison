@@ -16,8 +16,8 @@ use crate::crypto::SessionCipher;
 use crate::error::{CargaisonError, Result};
 use crate::manifest::{sanitize_relative_path, FileEntry, TransferManifest};
 use crate::protocol::{
-    read_chunk_frame, read_control, write_chunk_frame, write_control, write_stream_end, ChunkFrame,
-    ControlMsg, FileMissingPlan, CARGAISON_ALPN_V2,
+    read_chunk_frame, read_control, write_control, write_stream_end, ChunkFrame, ControlMsg,
+    FileMissingPlan, CARGAISON_ALPN_V2,
 };
 use crate::resume::{
     preallocate_part_file, read_chunk_at, save_checkpoint_bytes, write_chunk_at, ResumeState,
@@ -432,6 +432,30 @@ struct ChunkJob {
     plain_len: u32,
 }
 
+struct PreparedSendFrame {
+    bytes: Vec<u8>,
+    plain_len: u32,
+}
+
+fn record_worker_result(
+    res: std::result::Result<Result<()>, tokio::task::JoinError>,
+    worker_err: &mut Option<CargaisonError>,
+    worker_cancel: &CancellationToken,
+) {
+    let err = match res {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e,
+        Err(e) => CargaisonError::Protocol(format!("Join error: {e}")),
+    };
+    worker_cancel.cancel();
+    if worker_err.is_none()
+        || (matches!(worker_err, Some(CargaisonError::Cancelled))
+            && !matches!(err, CargaisonError::Cancelled))
+    {
+        *worker_err = Some(err);
+    }
+}
+
 /// Executes the sender-side parallel transfer loop after control negotiation (`StartTransfer`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sender_data_phase(
@@ -505,24 +529,22 @@ pub async fn run_sender_data_phase(
 
     let queue = Arc::new(tokio::sync::Mutex::new(jobs));
     let worker_cancel = cancel.child_token();
-    let mut handles = Vec::with_capacity(effective_streams);
+    let frame_cap = (effective_streams * 2).clamp(4, 24);
+    let (frame_tx, frame_rx) = mpsc::channel::<PreparedSendFrame>(frame_cap);
+    let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
 
-    for _ in 0..effective_streams {
-        let conn_c = conn.clone();
+    let prep_workers = effective_streams.clamp(1, 8);
+    let mut prep_handles = Vec::with_capacity(prep_workers);
+    for _ in 0..prep_workers {
         let queue_c = queue.clone();
         let files_c = opened_files.clone();
         let cipher_c = cipher.clone();
-        let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
         let chunk_hashes_c = chunk_hashes.clone();
+        let tx_c = frame_tx.clone();
         let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
 
-        handles.push(tokio::spawn(async move {
-            let mut stream = tokio::select! {
-                _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
-                res = conn_c.open_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
-            };
-
+        prep_handles.push(tokio::spawn(async move {
             loop {
                 if cancel_c.is_cancelled() {
                     return Err(CargaisonError::Cancelled);
@@ -541,22 +563,28 @@ pub async fn run_sender_data_phase(
                     .clone();
                 let cipher_task = cipher_c.clone();
 
-                let (ct, maybe_digest) =
+                let (frame_bytes, maybe_digest) =
                     tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<[u8; 32]>)> {
-                        let mut buf = vec![0u8; job.plain_len as usize];
-                        read_chunk_at(&file_handle, job.offset, &mut buf)?;
+                        let plen = job.plain_len as usize;
+                        let mut frame = vec![0u8; 20 + plen + 16];
+                        read_chunk_at(&file_handle, job.offset, &mut frame[20..20 + plen])?;
                         let digest = if compute_chunk_hash {
-                            Some(*blake3::hash(&buf).as_bytes())
+                            Some(*blake3::hash(&frame[20..20 + plen]).as_bytes())
                         } else {
                             None
                         };
-                        let ct = cipher_task.encrypt_chunk(
+                        let tag = cipher_task.encrypt_chunk_in_place(
                             &transfer_id,
                             job.file_index,
                             job.chunk_index,
-                            &buf,
+                            &mut frame[20..20 + plen],
                         )?;
-                        Ok((ct, digest))
+                        frame[20 + plen..].copy_from_slice(&tag);
+                        frame[0..4].copy_from_slice(&job.file_index.to_le_bytes());
+                        frame[4..12].copy_from_slice(&job.chunk_index.to_le_bytes());
+                        frame[12..16].copy_from_slice(&job.plain_len.to_le_bytes());
+                        frame[16..20].copy_from_slice(&((plen + 16) as u32).to_le_bytes());
+                        Ok((frame, digest))
                     })
                     .await
                     .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
@@ -572,19 +600,54 @@ pub async fn run_sender_data_phase(
 
                 tokio::select! {
                     _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
-                    res = write_chunk_frame(
-                        &mut stream,
-                        job.file_index,
-                        job.chunk_index,
-                        job.plain_len,
-                        &ct,
-                    ) => res?,
+                    res = tx_c.send(PreparedSendFrame { bytes: frame_bytes, plain_len: job.plain_len }) => {
+                        if res.is_err() {
+                            return Err(CargaisonError::Cancelled);
+                        }
+                    }
+                }
+            }
+            Ok::<(), CargaisonError>(())
+        }));
+    }
+    drop(frame_tx);
+
+    let mut handles = Vec::with_capacity(effective_streams);
+    for _ in 0..effective_streams {
+        let conn_c = conn.clone();
+        let rx_c = frame_rx.clone();
+        let meter_c = meter.clone();
+        let cancel_c = worker_cancel.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut stream = tokio::select! {
+                _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                res = conn_c.open_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
+            };
+
+            loop {
+                if cancel_c.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
+                }
+                let next_frame = tokio::select! {
+                    _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                    res = async {
+                        let mut guard = rx_c.lock().await;
+                        guard.recv().await
+                    } => res,
+                };
+                let Some(frame) = next_frame else {
+                    break;
+                };
+
+                tokio::select! {
+                    _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                    res = stream.write_all(&frame.bytes) => {
+                        res.map_err(|e| CargaisonError::Network(e.to_string()))?;
+                    }
                 }
 
-                meter_c.add_bytes(job.plain_len as u64);
-                meter_c
-                    .set_connection_kind(detect_connection_kind(&conn_c))
-                    .await;
+                meter_c.add_bytes(frame.plain_len as u64);
             }
 
             write_stream_end(&mut stream).await?;
@@ -597,21 +660,10 @@ pub async fn run_sender_data_phase(
 
     let mut worker_err: Option<CargaisonError> = None;
     for h in handles {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if worker_err.is_none() {
-                    worker_err = Some(e);
-                    worker_cancel.cancel();
-                }
-            }
-            Err(e) => {
-                if worker_err.is_none() {
-                    worker_err = Some(CargaisonError::Protocol(format!("Join error: {e}")));
-                    worker_cancel.cancel();
-                }
-            }
-        }
+        record_worker_result(h.await, &mut worker_err, &worker_cancel);
+    }
+    for h in prep_handles {
+        record_worker_result(h.await, &mut worker_err, &worker_cancel);
     }
 
     if let Some(err) = worker_err {
@@ -854,18 +906,36 @@ pub async fn run_receiver_data_phase(
     .await?;
 
     let worker_cancel = cancel.child_token();
-    let mut workers = Vec::with_capacity(effective_streams as usize);
+
+    let (ckpt_tx, mut ckpt_rx) = mpsc::channel::<(PathBuf, Vec<u8>)>(64);
+    let ckpt_handle = tokio::spawn(async move {
+        while let Some((first_fp, first_bytes)) = ckpt_rx.recv().await {
+            let mut batch: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+            batch.insert(first_fp, first_bytes);
+            while let Ok((fp, bytes)) = ckpt_rx.try_recv() {
+                batch.insert(fp, bytes);
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                for (fp, bytes) in batch {
+                    let _ = save_checkpoint_bytes(&fp, &bytes, false);
+                }
+            })
+            .await;
+        }
+    });
+
+    let frame_cap = (effective_streams as usize * 2).clamp(4, 24);
+    let (frame_tx, frame_rx) = mpsc::channel::<(u32, u64, u32, Vec<u8>)>(frame_cap);
+    let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
+
+    let mut reader_handles = Vec::with_capacity(effective_streams as usize);
     for _ in 0..effective_streams {
         let conn_c = conn.clone();
-        let targets_c = targets.clone();
-        let cipher_c = cipher.clone();
-        let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
         let manifest_files = manifest.files.clone();
-        let chunk_hashes_c = chunk_hashes.clone();
-        let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
+        let tx_c = frame_tx.clone();
 
-        workers.push(tokio::spawn(async move {
+        reader_handles.push(tokio::spawn(async move {
             let mut recv = tokio::select! {
                 _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
                 res = conn_c.accept_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
@@ -905,88 +975,112 @@ pub async fn run_receiver_data_phase(
                             ));
                         }
 
-                        let target = &targets_c[file_index as usize];
-                        let part_file = target.part_file.clone();
-                        let cipher_task = cipher_c.clone();
-
-                        let maybe_digest =
-                            tokio::task::spawn_blocking(move || -> Result<Option<[u8; 32]>> {
-                                let pt = cipher_task.decrypt_chunk(
-                                    &transfer_id,
-                                    file_index,
-                                    chunk_index,
-                                    plain_len,
-                                    &ciphertext,
-                                )?;
-                                let digest = if compute_chunk_hash {
-                                    Some(*blake3::hash(&pt).as_bytes())
-                                } else {
-                                    None
-                                };
-                                write_chunk_at(&part_file, offset, &pt)?;
-                                Ok(digest)
-                            })
-                            .await
-                            .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
-
-                        if let (Some(digest), Some(table)) =
-                            (maybe_digest, chunk_hashes_c.as_ref())
-                        {
-                            if let Some(slot_mutex) = table.get(file_index as usize) {
-                                let mut guard = slot_mutex.lock().unwrap();
-                                if let Some(slot) = guard.get_mut(chunk_index as usize) {
-                                    *slot = Some(digest);
+                        tokio::select! {
+                            _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                            res = tx_c.send((file_index, chunk_index, plain_len, ciphertext)) => {
+                                if res.is_err() {
+                                    return Err(CargaisonError::Cancelled);
                                 }
                             }
                         }
-
-                        let flush_payload = {
-                            let mut rs = target.resume.lock().unwrap();
-                            rs.mark_done(chunk_index);
-                            let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count.is_multiple_of(32) || rs.is_complete() {
-                                rs.to_bytes().ok().map(|b| (target.final_path.clone(), b))
-                            } else {
-                                None
-                            }
-                        };
-
-                        if let Some((fp, bytes)) = flush_payload {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = save_checkpoint_bytes(&fp, &bytes, false);
-                            })
-                            .await;
-                        }
-
-                        meter_c.add_bytes(plain_len as u64);
-                        meter_c
-                            .set_connection_kind(detect_connection_kind(&conn_c))
-                            .await;
                     }
                 }
             }
             Ok::<(), CargaisonError>(())
         }));
     }
+    drop(frame_tx);
+
+    let write_workers = (effective_streams as usize).clamp(2, 8);
+    let mut writer_handles = Vec::with_capacity(write_workers);
+    for _ in 0..write_workers {
+        let rx_c = frame_rx.clone();
+        let targets_c = targets.clone();
+        let cipher_c = cipher.clone();
+        let meter_c = meter.clone();
+        let cancel_c = worker_cancel.clone();
+        let manifest_files = manifest.files.clone();
+        let chunk_hashes_c = chunk_hashes.clone();
+        let ckpt_tx_c = ckpt_tx.clone();
+        let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
+
+        writer_handles.push(tokio::spawn(async move {
+            loop {
+                if cancel_c.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
+                }
+                let item = tokio::select! {
+                    _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                    res = async {
+                        let mut guard = rx_c.lock().await;
+                        guard.recv().await
+                    } => res,
+                };
+                let Some((file_index, chunk_index, plain_len, mut ciphertext)) = item else {
+                    break;
+                };
+
+                let entry = &manifest_files[file_index as usize];
+                let offset = chunk_index * (entry.chunk_size as u64);
+                let target = &targets_c[file_index as usize];
+                let part_file = target.part_file.clone();
+                let cipher_task = cipher_c.clone();
+
+                let maybe_digest =
+                    tokio::task::spawn_blocking(move || -> Result<Option<[u8; 32]>> {
+                        cipher_task.decrypt_chunk_in_place(
+                            &transfer_id,
+                            file_index,
+                            chunk_index,
+                            plain_len,
+                            &mut ciphertext,
+                        )?;
+                        let digest = if compute_chunk_hash {
+                            Some(*blake3::hash(&ciphertext).as_bytes())
+                        } else {
+                            None
+                        };
+                        write_chunk_at(&part_file, offset, &ciphertext)?;
+                        Ok(digest)
+                    })
+                    .await
+                    .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+
+                if let (Some(digest), Some(table)) = (maybe_digest, chunk_hashes_c.as_ref()) {
+                    if let Some(slot_mutex) = table.get(file_index as usize) {
+                        let mut guard = slot_mutex.lock().unwrap();
+                        if let Some(slot) = guard.get_mut(chunk_index as usize) {
+                            *slot = Some(digest);
+                        }
+                    }
+                }
+
+                {
+                    let mut rs = target.resume.lock().unwrap();
+                    rs.mark_done(chunk_index);
+                    let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_multiple_of(32) || rs.is_complete() {
+                        if let Ok(bytes) = rs.to_bytes() {
+                            let _ = ckpt_tx_c.try_send((target.final_path.clone(), bytes));
+                        }
+                    }
+                }
+
+                meter_c.add_bytes(plain_len as u64);
+            }
+            Ok::<(), CargaisonError>(())
+        }));
+    }
 
     let mut worker_err: Option<CargaisonError> = None;
-    for w in workers {
-        match w.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if worker_err.is_none() {
-                    worker_err = Some(e);
-                    worker_cancel.cancel();
-                }
-            }
-            Err(e) => {
-                if worker_err.is_none() {
-                    worker_err = Some(CargaisonError::Protocol(format!("Join error: {e}")));
-                    worker_cancel.cancel();
-                }
-            }
-        }
+    for r in reader_handles {
+        record_worker_result(r.await, &mut worker_err, &worker_cancel);
     }
+    for w in writer_handles {
+        record_worker_result(w.await, &mut worker_err, &worker_cancel);
+    }
+    drop(ckpt_tx);
+    let _ = ckpt_handle.await;
 
     if let Some(err) = worker_err {
         let snapshots: Vec<(PathBuf, Vec<u8>)> = targets
@@ -1199,16 +1293,25 @@ pub fn spawn_meter_ticker(
     meter: Arc<LiveMeter>,
     active_map: Arc<RwLock<HashMap<String, ActiveTransferControl>>>,
     event_tx: mpsc::UnboundedSender<crate::node::CoreEvent>,
+    conn: Connection,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut prev_bytes = meter.transferred.load(Ordering::Relaxed);
         let mut last = Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_millis(150));
+        let mut tick_idx: u64 = 0;
         loop {
             ticker.tick().await;
             let now = Instant::now();
             let elapsed = now.duration_since(last).as_secs_f64();
             last = now;
+
+            if tick_idx == 0 || tick_idx.is_multiple_of(10) {
+                meter
+                    .set_connection_kind(detect_connection_kind(&conn))
+                    .await;
+            }
+            tick_idx = tick_idx.wrapping_add(1);
 
             let (transferred_bytes, speed_bps, speed_history, eta_seconds) =
                 meter.sample_tick(&mut prev_bytes, elapsed);

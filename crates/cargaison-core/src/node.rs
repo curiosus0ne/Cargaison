@@ -109,9 +109,9 @@ impl ProtocolHandler for CargaisonProtocolHandler {
 
 fn high_throughput_quic_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(128 * 1024 * 1024))
-        .send_window(64 * 1024 * 1024)
+        .stream_receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(256 * 1024 * 1024))
+        .send_window(128 * 1024 * 1024)
         .max_concurrent_uni_streams(VarInt::from_u32(64))
         .max_concurrent_bidi_streams(VarInt::from_u32(32))
         .keep_alive_interval(Duration::from_secs(5))
@@ -974,6 +974,12 @@ impl CargaisonNode {
         Ok(())
     }
 
+    pub fn remove_history_item(&self, id: &str, finished_at_unix: u64) -> Result<Vec<HistoryRecord>> {
+        let list = self.inner.store.remove_history_item(id, finished_at_unix)?;
+        let _ = self.inner.event_tx.send(CoreEvent::HistoryUpdated(list.clone()));
+        Ok(list)
+    }
+
     pub fn list_friends(&self) -> Result<Vec<FriendEntry>> {
         self.inner.store.load_friends()
     }
@@ -1562,6 +1568,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 meter.clone(),
                 inner.active_transfers.clone(),
                 inner.event_tx.clone(),
+                conn.clone(),
             );
 
             let cipher = SessionCipher::new(offer.password_key);
@@ -1826,6 +1833,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 meter.clone(),
                 inner.active_transfers.clone(),
                 inner.event_tx.clone(),
+                conn.clone(),
             );
 
             let cipher = SessionCipher::new(key);
@@ -2178,6 +2186,7 @@ async fn execute_ticket_receive_once(
         meter.clone(),
         inner.active_transfers.clone(),
         inner.event_tx.clone(),
+        conn.clone(),
     );
 
     let cipher = SessionCipher::new(key);
@@ -2324,6 +2333,7 @@ async fn execute_friend_send(
         meter.clone(),
         inner.active_transfers.clone(),
         inner.event_tx.clone(),
+        conn.clone(),
     );
 
     let cipher = SessionCipher::new(password_key);
@@ -2428,6 +2438,14 @@ async fn finalize_transfer_state<T: FinalOutcome>(
     };
 
     if let Some((snap, maybe_hist)) = maybe_record {
+        if snap.status == TransferStatus::Cancelled {
+            inner.active_transfers.write().await.remove(&id);
+            if let Ok(u) = uuid::Uuid::parse_str(&id) {
+                inner.offers.write().await.remove(u.as_bytes());
+            }
+            let _ = inner.event_tx.send(CoreEvent::TransferRemoved(id));
+            return;
+        }
         if snap.status == TransferStatus::Completed {
             if let Ok(u) = uuid::Uuid::parse_str(&id) {
                 inner.offers.write().await.remove(u.as_bytes());

@@ -304,6 +304,21 @@ impl AppStore {
         self.write_atomic(&path, b"[]")
     }
 
+    pub fn remove_history_item(&self, id: &str, finished_at_unix: u64) -> Result<Vec<HistoryRecord>> {
+        let mut list = self.load_history()?;
+        if let Some(pos) = list
+            .iter()
+            .position(|r| r.id == id && r.finished_at_unix == finished_at_unix)
+        {
+            list.remove(pos);
+            let path = self.root.join("history.json");
+            let json = serde_json::to_vec_pretty(&list)
+                .map_err(|e| crate::error::CargaisonError::Serialization(e.to_string()))?;
+            self.write_atomic(&path, &json)?;
+        }
+        Ok(list)
+    }
+
     fn write_atomic(&self, path: &Path, data: &[u8]) -> Result<()> {
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
@@ -385,5 +400,41 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert!(!parsed[0].request_delivered);
         assert!(!parsed[0].mutual_confirmed);
+    }
+
+    #[test]
+    fn remove_history_item_removes_exact_record() {
+        let tmp = tempdir().unwrap();
+        let store = AppStore::new(tmp.path().to_path_buf()).unwrap();
+        let r1 = HistoryRecord {
+            id: "tx-1".into(),
+            direction: TransferDirection::Receive,
+            peer_name: "Alice".into(),
+            display_name: "a.bin".into(),
+            total_bytes: 100,
+            total_files: 1,
+            avg_speed_bps: 50,
+            status: "completed".into(),
+            dest_path: None,
+            finished_at_unix: 1000,
+        };
+        let r2 = HistoryRecord {
+            id: "tx-2".into(),
+            direction: TransferDirection::Send,
+            peer_name: "Bob".into(),
+            display_name: "b.bin".into(),
+            total_bytes: 200,
+            total_files: 1,
+            avg_speed_bps: 60,
+            status: "failed".into(),
+            dest_path: None,
+            finished_at_unix: 2000,
+        };
+        store.push_history(r1).unwrap();
+        store.push_history(r2).unwrap();
+
+        let remaining = store.remove_history_item("tx-1", 1000).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "tx-2");
     }
 }

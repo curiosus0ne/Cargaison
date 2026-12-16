@@ -125,6 +125,15 @@ export function TransfersView({
     }
   };
 
+  const handleRemoveHistoryItem = async (id: string, finishedAtUnix: number) => {
+    try {
+      await api.removeHistoryItem(id, finishedAtUnix);
+      onRefresh();
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
+
   return (
     <div className="h-full overflow-y-auto px-6 py-5 space-y-6">
       <div>
@@ -286,11 +295,12 @@ export function TransfersView({
                         <button
                           type="button"
                           onClick={() => handleDismiss(t.id)}
-                          aria-label="Retirer de la liste"
-                          title="Retirer de la liste"
-                          className="inline-flex items-center justify-center rounded-md bg-[#18191a] hover:bg-[#191a1b] border border-[#34343a] p-1.5 text-[#8a8f98] hover:text-[#f7f8f8] cursor-pointer"
+                          aria-label="Supprimer de l'écran Transferts"
+                          title="Supprimer de l'écran Transferts"
+                          className="inline-flex items-center gap-1 rounded-md bg-[#18191a] hover:bg-[#e5484d]/15 border border-[#34343a] px-2.5 py-1 text-[12px] text-[#8a8f98] hover:text-[#e5484d] cursor-pointer"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Supprimer</span>
                         </button>
                       )}
                     </div>
@@ -446,6 +456,15 @@ export function TransfersView({
                       <span>Dossier</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveHistoryItem(h.id, h.finished_at_unix)}
+                    aria-label="Supprimer de l'historique"
+                    title="Supprimer de l'historique"
+                    className="inline-flex items-center justify-center rounded-md p-1.5 text-[#8a8f98] hover:text-[#e5484d] hover:bg-[#18191a] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             ))}

@@ -226,6 +226,19 @@ async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn remove_history_item(
+    state: State<'_, AppState>,
+    id: String,
+    finished_at_unix: u64,
+) -> Result<Vec<HistoryRecord>, String> {
+    state
+        .node()
+        .await?
+        .remove_history_item(&id, finished_at_unix)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_friends(state: State<'_, AppState>) -> Result<Vec<FriendEntry>, String> {
     state
         .node()
@@ -617,6 +630,7 @@ pub fn run() {
             list_transfers,
             list_history,
             clear_history,
+            remove_history_item,
             list_friends,
             add_friend,
             update_friend,

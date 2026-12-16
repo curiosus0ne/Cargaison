@@ -1,6 +1,6 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -72,6 +72,56 @@ impl SessionCipher {
                     "Échec d'authentification cryptographique du bloc (AEAD)".into(),
                 )
             })
+    }
+
+    pub fn encrypt_chunk_in_place(
+        &self,
+        transfer_id: &[u8; 16],
+        file_index: u32,
+        chunk_index: u64,
+        buf: &mut [u8],
+    ) -> Result<[u8; 16]> {
+        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let nonce_bytes = chunk_nonce(transfer_id, file_index, chunk_index);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+        let aad = chunk_aad(transfer_id, file_index, chunk_index, buf.len() as u32);
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, &aad, buf)
+            .map_err(|_| CargaisonError::Protocol("Échec de chiffrement de bloc".into()))?;
+        let mut out = [0u8; 16];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    pub fn decrypt_chunk_in_place(
+        &self,
+        transfer_id: &[u8; 16],
+        file_index: u32,
+        chunk_index: u64,
+        plain_len: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let plen = plain_len as usize;
+        if buf.len() != plen + 16 {
+            return Err(CargaisonError::Protocol(
+                "Longueur de bloc chiffré invalide (AEAD)".into(),
+            ));
+        }
+        let cipher = XChaCha20Poly1305::new((&self.key).into());
+        let nonce_bytes = chunk_nonce(transfer_id, file_index, chunk_index);
+        let nonce = XNonce::from_slice(&nonce_bytes);
+        let aad = chunk_aad(transfer_id, file_index, chunk_index, plain_len);
+        let (ct_slice, tag_slice) = buf.split_at_mut(plen);
+        let tag = chacha20poly1305::Tag::from_slice(tag_slice);
+        cipher
+            .decrypt_in_place_detached(nonce, &aad, ct_slice, tag)
+            .map_err(|_| {
+                CargaisonError::Protocol(
+                    "Échec d'authentification cryptographique du bloc (AEAD)".into(),
+                )
+            })?;
+        buf.truncate(plen);
+        Ok(())
     }
 }
 
@@ -198,5 +248,35 @@ mod tests {
 
         assert!(verify_auth_proof(&key_ok, &challenge, &proof_ok));
         assert!(!verify_auth_proof(&key_ok, &challenge, &proof_bad));
+    }
+
+    #[test]
+    fn in_place_crypto_matches_allocating_roundtrip() {
+        let secret = [5u8; 32];
+        let salt = [8u8; 16];
+        let transfer_id = [12u8; 16];
+        let key = derive_session_key(&secret, &salt, None).unwrap();
+        let cipher = SessionCipher::new(key);
+
+        let data = b"Zero-copy XChaCha20-Poly1305 in-place payload verification!";
+        let expected_ct = cipher.encrypt_chunk(&transfer_id, 2, 99, data).unwrap();
+
+        let mut buf = data.to_vec();
+        let tag = cipher
+            .encrypt_chunk_in_place(&transfer_id, 2, 99, &mut buf)
+            .unwrap();
+        buf.extend_from_slice(&tag);
+        assert_eq!(buf, expected_ct);
+
+        let mut bad = buf.clone();
+        *bad.last_mut().unwrap() ^= 0x80;
+        assert!(cipher
+            .decrypt_chunk_in_place(&transfer_id, 2, 99, data.len() as u32, &mut bad)
+            .is_err());
+
+        cipher
+            .decrypt_chunk_in_place(&transfer_id, 2, 99, data.len() as u32, &mut buf)
+            .unwrap();
+        assert_eq!(buf, data);
     }
 }

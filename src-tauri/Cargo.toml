@@ -1,6 +1,6 @@
 [package]
 name = "cargaison"
-version = "0.3.4"
+version = "0.3.5"
 description = "Cargaison — Transfert de fichiers P2P chiffré sans limite"
 authors = ["Cargaison"]
 edition = "2021"
