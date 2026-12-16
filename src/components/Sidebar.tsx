@@ -16,6 +16,7 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   activeTransfersCount: number;
   incomingOffersCount: number;
+  incomingFriendRequestsCount: number;
   identity: IdentityInfo | null;
   appVersion: string;
   onOpenOnboarding: () => void;
@@ -26,6 +27,7 @@ export function Sidebar({
   onSelectTab,
   activeTransfersCount,
   incomingOffersCount,
+  incomingFriendRequestsCount,
   identity,
   appVersion,
   onOpenOnboarding,
@@ -51,7 +53,13 @@ export function Sidebar({
       icon: Activity,
       badge: activeTransfersCount > 0 ? activeTransfersCount : undefined,
     },
-    { id: "friends", label: "Amis", icon: Users },
+    {
+      id: "friends",
+      label: "Amis",
+      icon: Users,
+      badge: incomingFriendRequestsCount > 0 ? incomingFriendRequestsCount : undefined,
+      badgeHighlight: incomingFriendRequestsCount > 0,
+    },
     { id: "settings", label: "Paramètres", icon: Settings },
   ];
 

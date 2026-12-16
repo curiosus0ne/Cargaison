@@ -12,7 +12,7 @@ pub use error::{CargaisonError, Result};
 pub use manifest::{LocalPathSummary, TransferManifest};
 pub use node::{CargaisonNode, CoreEvent, IdentityInfo, NodeStatus};
 pub use protocol::{CARGAISON_ALPN, CARGAISON_ALPN_V2};
-pub use store::{AppConfig, FriendEntry, HistoryRecord, TransferDirection};
+pub use store::{AppConfig, FriendEntry, HistoryRecord, IncomingFriendRequest, TransferDirection};
 pub use ticket::{FriendCode, TicketPreview, TransferTicket};
 pub use transfer::{
     ConnectionKind, IncomingFriendOffer, OfferCreated, TransferSnapshot, TransferStatus,

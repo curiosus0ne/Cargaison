@@ -5,6 +5,7 @@ import type {
   HistoryRecord,
   IdentityInfo,
   IncomingFriendOffer,
+  IncomingFriendRequest,
   LocalPathSummary,
   NodeStatus,
   OfferCreated,
@@ -46,5 +47,11 @@ export const api = {
     invoke<FriendEntry[]>("update_friend", { endpointId, alias, autoAccept }),
   removeFriend: (endpointId: string) => invoke<FriendEntry[]>("remove_friend", { endpointId }),
   pingFriend: (endpointId: string) => invoke<number>("ping_friend", { endpointId }),
+  listIncomingFriendRequests: () =>
+    invoke<IncomingFriendRequest[]>("list_incoming_friend_requests"),
+  respondFriendRequest: (senderId: string, accept: boolean, alias: string | null) =>
+    invoke<FriendEntry[]>("respond_friend_request", { senderId, accept, alias }),
+  resendFriendRequest: (endpointId: string) =>
+    invoke<boolean>("resend_friend_request", { endpointId }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
 };

@@ -279,7 +279,7 @@ export function OnboardingModal({
                       Avec tes amis réguliers (sans copier de ticket)
                     </div>
                     <div className="text-[12px] text-[#8a8f98] mt-0.5">
-                      Dans « Amis », échangez votre <span className="font-mono-tabular text-[#d0d6e0]">Code Ami</span> une seule fois. Ensuite, tu peux envoyer des fichiers en 1 clic : ton ami reçoit une notification Windows pour accepter.
+                      Dans « Amis », un seul échange de <span className="font-mono-tabular text-[#d0d6e0]">Code Ami</span> suffit : ton ami reçoit automatiquement une demande qu'il accepte en 1 clic. Ensuite, vous pouvez vous envoyer des fichiers directement.
                     </div>
                   </div>
                 </div>

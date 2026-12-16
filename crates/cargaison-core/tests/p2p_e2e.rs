@@ -601,3 +601,113 @@ async fn test_v2_streaming_verify_empty_small_and_resumed_files() {
     node_a.shutdown().await;
     node_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_mutual_friend_request_accept_and_reverse_send() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let id_a = node_a.get_identity().await.unwrap();
+    let id_b = node_b.get_identity().await.unwrap();
+
+    // Node A adds Node B by address (simulates pasting Node B's Friend Code)
+    node_a
+        .add_friend_by_addr_for_test(node_b.endpoint_addr(), Some("AmiB".into()))
+        .await
+        .unwrap();
+
+    // Node B must receive an IncomingFriendRequest without pasting Node A's code
+    let incoming_req = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
+            .await
+            .expect("timeout waiting IncomingFriendRequest")
+        {
+            Some(CoreEvent::IncomingFriendRequest(req)) => break req,
+            Some(_) => {}
+            None => panic!("channel B closed"),
+        }
+    };
+    assert_eq!(incoming_req.sender_id, id_a.endpoint_id);
+    assert_eq!(node_b.list_incoming_friend_requests().unwrap().len(), 1);
+
+    // Node B accepts the friend request with a custom alias
+    let friends_b = node_b
+        .respond_friend_request(&incoming_req.sender_id, true, Some("MonPoteA".into()))
+        .await
+        .unwrap();
+    assert_eq!(friends_b.len(), 1);
+    assert_eq!(friends_b[0].alias, "MonPoteA");
+    assert_eq!(friends_b[0].endpoint_id, id_a.endpoint_id);
+    assert!(friends_b[0].mutual_confirmed);
+    assert!(node_b.list_incoming_friend_requests().unwrap().is_empty());
+
+    // Node A receives FriendRequestAccepted and marks Node B mutual
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_a.recv())
+            .await
+            .expect("timeout waiting FriendRequestAccepted")
+        {
+            Some(CoreEvent::FriendRequestAccepted { endpoint_id, .. }) => {
+                assert_eq!(endpoint_id, id_b.endpoint_id);
+                break;
+            }
+            Some(_) => {}
+            None => panic!("channel A closed"),
+        }
+    }
+    let friends_a = node_a.list_friends().unwrap();
+    assert_eq!(friends_a.len(), 1);
+    assert!(friends_a[0].request_delivered);
+    assert!(friends_a[0].mutual_confirmed);
+
+    // Node B can immediately send a file back to Node A using its friends list (no FriendCode from A)
+    let file_b = src_dir.path().join("retour_ami.txt");
+    let content = b"Bonjour depuis Bob sans avoir colle ton code !".to_vec();
+    std::fs::write(&file_b, &content).unwrap();
+
+    let send_id = node_b
+        .send_to_friend(id_a.endpoint_id.clone(), vec![file_b], None)
+        .await
+        .unwrap();
+
+    let offer_id = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_a.recv())
+            .await
+            .expect("timeout waiting reverse friend offer")
+        {
+            Some(CoreEvent::IncomingFriendOffer(offer)) => break offer.offer_id,
+            Some(_) => {}
+            None => panic!("channel A closed"),
+        }
+    };
+
+    node_a
+        .respond_friend_offer(&offer_id, true, Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &send_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("retour_ami.txt")).unwrap(),
+        content
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

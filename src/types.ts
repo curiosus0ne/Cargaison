@@ -119,6 +119,21 @@ export interface FriendEntry {
   relay_url: string | null;
   auto_accept: boolean;
   added_at_unix: number;
+  request_delivered: boolean;
+  mutual_confirmed: boolean;
+}
+
+export interface IncomingFriendRequest {
+  sender_id: string;
+  sender_name: string;
+  sender_fingerprint: string;
+  relay_url: string | null;
+  received_at_unix: number;
+}
+
+export interface FriendRequestAcceptedEvent {
+  endpoint_id: string;
+  display_name: string;
 }
 
 export interface HistoryRecord {

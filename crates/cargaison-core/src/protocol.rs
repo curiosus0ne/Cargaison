@@ -72,6 +72,18 @@ pub enum ControlMsg {
     Error {
         message: String,
     },
+    FriendRequest {
+        sender_name: String,
+        relay_url: Option<String>,
+    },
+    FriendRequestAck {
+        already_friends: bool,
+        display_name: String,
+    },
+    FriendRequestAccepted {
+        display_name: String,
+        relay_url: Option<String>,
+    },
 }
 
 pub async fn write_control(send: &mut SendStream, msg: &ControlMsg) -> Result<()> {

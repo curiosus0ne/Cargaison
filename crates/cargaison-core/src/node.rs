@@ -19,7 +19,10 @@ use crate::crypto::{
 use crate::error::{CargaisonError, Result};
 use crate::manifest::build_manifest;
 use crate::protocol::{read_control, write_control, ControlMsg, CARGAISON_ALPN, CARGAISON_ALPN_V2};
-use crate::store::{unix_now, AppConfig, AppStore, FriendEntry, HistoryRecord, TransferDirection};
+use crate::store::{
+    unix_now, AppConfig, AppStore, FriendEntry, HistoryRecord, IncomingFriendRequest,
+    TransferDirection,
+};
 use crate::ticket::{FriendCode, TransferTicket};
 use crate::transfer::{
     cleanup_incomplete_files, detect_connection_kind, run_receiver_data_phase,
@@ -54,6 +57,12 @@ pub enum CoreEvent {
     NodeStatusChanged(NodeStatus),
     HistoryUpdated(Vec<HistoryRecord>),
     FriendsUpdated(Vec<FriendEntry>),
+    IncomingFriendRequest(IncomingFriendRequest),
+    FriendRequestsUpdated(Vec<IncomingFriendRequest>),
+    FriendRequestAccepted {
+        endpoint_id: String,
+        display_name: String,
+    },
 }
 
 #[derive(Clone)]
@@ -69,6 +78,7 @@ struct NodeInner {
     offers: Arc<RwLock<HashMap<[u8; 16], Arc<OutgoingTicketOffer>>>>,
     active_transfers: Arc<RwLock<HashMap<String, ActiveTransferControl>>>,
     pending_friend_offers: Arc<RwLock<HashMap<String, PendingFriendOffer>>>,
+    recent_peer_addrs: RwLock<HashMap<String, EndpointAddr>>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
 }
 
@@ -164,6 +174,7 @@ impl CargaisonNode {
             offers: Arc::new(RwLock::new(HashMap::new())),
             active_transfers: Arc::new(RwLock::new(HashMap::new())),
             pending_friend_offers: Arc::new(RwLock::new(HashMap::new())),
+            recent_peer_addrs: RwLock::new(HashMap::new()),
             event_tx,
         });
 
@@ -188,9 +199,32 @@ impl CargaisonNode {
         tokio::spawn(async move {
             let _ = tokio::time::timeout(Duration::from_secs(4), inner.endpoint.online()).await;
             let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            let mut tick_count: u64 = 0;
             loop {
                 let status = build_node_status(&inner).await;
                 let _ = inner.event_tx.send(CoreEvent::NodeStatusChanged(status));
+                tick_count = tick_count.wrapping_add(1);
+                if tick_count == 2 || tick_count.is_multiple_of(10) {
+                    if let Ok(friends) = inner.store.load_friends() {
+                        for f in friends {
+                            if !f.request_delivered && !f.mutual_confirmed {
+                                if let Ok(eid) = EndpointId::from_str(&f.endpoint_id) {
+                                    let inner_c = inner.clone();
+                                    let relay_owned = f.relay_url.clone();
+                                    tokio::spawn(async move {
+                                        let addr = resolve_friend_addr(
+                                            &inner_c,
+                                            eid,
+                                            relay_owned.as_deref(),
+                                        )
+                                        .await;
+                                        let _ = deliver_friend_request_once(inner_c, addr).await;
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 ticker.tick().await;
             }
         });
@@ -443,12 +477,12 @@ impl CargaisonNode {
         let peer_label = friend
             .map(|f| f.alias.clone())
             .unwrap_or_else(|| format_fingerprint(eid.as_bytes()));
-        let mut addr = EndpointAddr::new(eid);
-        if let Some(Some(r)) = friend.map(|f| f.relay_url.as_ref()) {
-            if let Ok(url) = RelayUrl::from_str(r) {
-                addr = addr.with_relay_url(url);
-            }
-        }
+        let addr = resolve_friend_addr(
+            &self.inner,
+            eid,
+            friend.and_then(|f| f.relay_url.as_deref()),
+        )
+        .await;
 
         let (manifest, source_paths) = build_manifest(&paths)?;
         let mut transfer_id = [0u8; 16];
@@ -805,19 +839,151 @@ impl CargaisonNode {
                 "Tu ne peux pas t'ajouter toi-même".into(),
             ));
         }
+        let eid_str = fc.endpoint_id.to_string();
         let alias = alias_override
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or(fc.display_name);
-        let list = self
-            .inner
-            .store
-            .upsert_friend(fc.endpoint_id, alias, fc.relay_url)?;
+        let (removed_req, remaining_reqs) = self.inner.store.remove_friend_request(&eid_str)?;
+        let mut list =
+            self.inner
+                .store
+                .upsert_friend(fc.endpoint_id, alias, fc.relay_url.clone())?;
+        if removed_req.is_some() {
+            list = self.inner.store.set_friend_request_state(
+                &eid_str,
+                Some(true),
+                Some(true),
+                fc.relay_url.clone(),
+            )?;
+            let _ = self
+                .inner
+                .event_tx
+                .send(CoreEvent::FriendRequestsUpdated(remaining_reqs));
+        }
         let _ = self
             .inner
             .event_tx
             .send(CoreEvent::FriendsUpdated(list.clone()));
+
+        let mut addr = EndpointAddr::new(fc.endpoint_id);
+        if let Some(ref r) = fc.relay_url {
+            if let Ok(url) = RelayUrl::from_str(r) {
+                addr = addr.with_relay_url(url);
+            }
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner_c = self.inner.clone();
+            let was_incoming = removed_req.is_some();
+            handle.spawn(async move {
+                if was_incoming {
+                    deliver_friend_request_accepted(inner_c, addr).await;
+                } else {
+                    let _ = deliver_friend_request_once(inner_c, addr).await;
+                }
+            });
+        }
         Ok(list)
+    }
+
+    pub async fn add_friend_by_addr_for_test(
+        &self,
+        addr: EndpointAddr,
+        alias: Option<String>,
+    ) -> Result<Vec<FriendEntry>> {
+        if addr.id == self.inner.endpoint.id() {
+            return Err(CargaisonError::InvalidTicket(
+                "Tu ne peux pas t'ajouter toi-même".into(),
+            ));
+        }
+        let eid_str = addr.id.to_string();
+        self.inner
+            .recent_peer_addrs
+            .write()
+            .await
+            .insert(eid_str.clone(), addr.clone());
+        let label = alias
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format_fingerprint(addr.id.as_bytes()));
+        let relay_str = addr.relay_urls().next().map(|u| u.to_string());
+        let list = self
+            .inner
+            .store
+            .upsert_friend(addr.id, label, relay_str)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendsUpdated(list.clone()));
+        let inner_c = self.inner.clone();
+        tokio::spawn(async move {
+            let _ = deliver_friend_request_once(inner_c, addr).await;
+        });
+        Ok(list)
+    }
+
+    pub fn list_incoming_friend_requests(&self) -> Result<Vec<IncomingFriendRequest>> {
+        self.inner.store.load_friend_requests()
+    }
+
+    pub async fn respond_friend_request(
+        &self,
+        sender_id: &str,
+        accept: bool,
+        alias_override: Option<String>,
+    ) -> Result<Vec<FriendEntry>> {
+        let (removed, remaining) = self.inner.store.remove_friend_request(sender_id)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendRequestsUpdated(remaining));
+
+        if !accept {
+            return self.inner.store.load_friends();
+        }
+
+        let req = removed.ok_or(CargaisonError::OfferNotFound)?;
+        let eid = EndpointId::from_str(req.sender_id.trim())
+            .map_err(|e| CargaisonError::InvalidTicket(e.to_string()))?;
+        let alias = alias_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(req.sender_name);
+        self.inner
+            .store
+            .upsert_friend(eid, alias, req.relay_url.clone())?;
+        let friends = self.inner.store.set_friend_request_state(
+            &req.sender_id,
+            Some(true),
+            Some(true),
+            req.relay_url.clone(),
+        )?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendsUpdated(friends.clone()));
+
+        let addr = resolve_friend_addr(&self.inner, eid, req.relay_url.as_deref()).await;
+        let inner_c = self.inner.clone();
+        tokio::spawn(async move {
+            deliver_friend_request_accepted(inner_c, addr).await;
+        });
+
+        Ok(friends)
+    }
+
+    pub async fn resend_friend_request(&self, endpoint_id: &str) -> Result<bool> {
+        let eid = EndpointId::from_str(endpoint_id.trim())
+            .map_err(|e| CargaisonError::InvalidTicket(e.to_string()))?;
+        let friends = self.inner.store.load_friends()?;
+        let relay = friends
+            .iter()
+            .find(|f| f.endpoint_id == endpoint_id)
+            .and_then(|f| f.relay_url.clone());
+        let addr = resolve_friend_addr(&self.inner, eid, relay.as_deref()).await;
+        deliver_friend_request_once(self.inner.clone(), addr)
+            .await
+            .map(|()| true)
     }
 
     pub fn update_friend(
@@ -858,16 +1024,11 @@ impl CargaisonNode {
         let eid = EndpointId::from_str(endpoint_id.trim())
             .map_err(|e| CargaisonError::InvalidTicket(e.to_string()))?;
         let friends = self.inner.store.load_friends()?;
-        let mut addr = EndpointAddr::new(eid);
-        if let Some(Some(r)) = friends
+        let relay = friends
             .iter()
             .find(|f| f.endpoint_id == endpoint_id)
-            .map(|f| f.relay_url.as_ref())
-        {
-            if let Ok(url) = RelayUrl::from_str(r) {
-                addr = addr.with_relay_url(url);
-            }
-        }
+            .and_then(|f| f.relay_url.as_deref());
+        let addr = resolve_friend_addr(&self.inner, eid, relay).await;
         let my_name = self.inner.config.read().await.display_name.clone();
         let start = Instant::now();
         let conn = tokio::time::timeout(
@@ -888,6 +1049,143 @@ impl CargaisonNode {
         conn.close(0u32.into(), b"ping done");
         Ok(rtt)
     }
+}
+
+async fn resolve_friend_addr(
+    inner: &NodeInner,
+    endpoint_id: EndpointId,
+    relay_url: Option<&str>,
+) -> EndpointAddr {
+    let mut addr = inner
+        .recent_peer_addrs
+        .read()
+        .await
+        .get(&endpoint_id.to_string())
+        .cloned()
+        .unwrap_or_else(|| EndpointAddr::new(endpoint_id));
+    if let Some(r) = relay_url {
+        if let Ok(url) = RelayUrl::from_str(r) {
+            addr = addr.with_relay_url(url);
+        }
+    }
+    addr
+}
+
+async fn cache_peer_addr_from_conn(
+    inner: &NodeInner,
+    conn: &Connection,
+    relay_url: Option<&str>,
+) {
+    let remote_id = conn.remote_id();
+    let mut addr = EndpointAddr::new(remote_id)
+        .with_addrs(conn.paths().iter().map(|p| p.remote_addr().clone()));
+    if let Some(r) = relay_url {
+        if let Ok(url) = RelayUrl::from_str(r) {
+            addr = addr.with_relay_url(url);
+        }
+    }
+    inner
+        .recent_peer_addrs
+        .write()
+        .await
+        .insert(remote_id.to_string(), addr);
+}
+
+async fn deliver_friend_request_once(inner: Arc<NodeInner>, addr: EndpointAddr) -> Result<()> {
+    let conn = tokio::time::timeout(
+        Duration::from_secs(8),
+        connect_with_alpn_fallback(&inner.endpoint, addr.clone(), &CancellationToken::new()),
+    )
+    .await
+    .map_err(|_| {
+        CargaisonError::Network(
+            "Ami hors ligne — la demande sera réessayée automatiquement".into(),
+        )
+    })??;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+    let my_name = inner.config.read().await.display_name.clone();
+    let my_relay = inner
+        .endpoint
+        .addr()
+        .relay_urls()
+        .next()
+        .map(|u| u.to_string());
+
+    write_control(
+        &mut send,
+        &ControlMsg::FriendRequest {
+            sender_name: my_name,
+            relay_url: my_relay,
+        },
+    )
+    .await?;
+
+    match tokio::time::timeout(Duration::from_secs(6), read_control(&mut recv)).await {
+        Ok(Ok(ControlMsg::FriendRequestAck { already_friends, .. })) => {
+            let mutual = if already_friends { Some(true) } else { None };
+            let updated = inner.store.set_friend_request_state(
+                &addr.id.to_string(),
+                Some(true),
+                mutual,
+                None,
+            )?;
+            let _ = inner.event_tx.send(CoreEvent::FriendsUpdated(updated));
+            let _ = send.finish();
+            conn.close(0u32.into(), b"friend_req_done");
+            Ok(())
+        }
+        Ok(Ok(_)) => Err(CargaisonError::Protocol(
+            "Réponse FriendRequestAck attendue".into(),
+        )),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(CargaisonError::Network(
+            "Délai dépassé lors de l'envoi de la demande d'ami".into(),
+        )),
+    }
+}
+
+async fn deliver_friend_request_accepted(inner: Arc<NodeInner>, addr: EndpointAddr) {
+    let Ok(Ok(conn)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        connect_with_alpn_fallback(&inner.endpoint, addr, &CancellationToken::new()),
+    )
+    .await
+    else {
+        return;
+    };
+
+    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        return;
+    };
+
+    let my_name = inner.config.read().await.display_name.clone();
+    let my_relay = inner
+        .endpoint
+        .addr()
+        .relay_urls()
+        .next()
+        .map(|u| u.to_string());
+
+    if write_control(
+        &mut send,
+        &ControlMsg::FriendRequestAccepted {
+            display_name: my_name,
+            relay_url: my_relay,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(3), read_control(&mut recv)).await;
+    conn.close(0u32.into(), b"friend_ack_done");
 }
 
 async fn build_node_status(inner: &NodeInner) -> NodeStatus {
@@ -1265,6 +1563,96 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             }
 
             finalize_transfer_state(inner, transfer_id_str, res.map(Some)).await;
+            Ok(())
+        }
+        ControlMsg::FriendRequest {
+            sender_name,
+            relay_url,
+        } => {
+            let remote_id = conn.remote_id();
+            let remote_id_str = remote_id.to_string();
+            cache_peer_addr_from_conn(&inner, &conn, relay_url.as_deref()).await;
+
+            let my_name = inner.config.read().await.display_name.clone();
+            let friends = inner.store.load_friends()?;
+            let already_friends = friends.iter().any(|f| f.endpoint_id == remote_id_str);
+
+            if already_friends {
+                let updated = inner.store.set_friend_request_state(
+                    &remote_id_str,
+                    Some(true),
+                    Some(true),
+                    relay_url,
+                )?;
+                let _ = inner.event_tx.send(CoreEvent::FriendsUpdated(updated));
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::FriendRequestAck {
+                        already_friends: true,
+                        display_name: my_name,
+                    },
+                )
+                .await?;
+            } else {
+                let fp = format_fingerprint(remote_id.as_bytes());
+                let clean_name = if sender_name.trim().is_empty() {
+                    fp.clone()
+                } else {
+                    sender_name.trim().to_string()
+                };
+                let req = IncomingFriendRequest {
+                    sender_id: remote_id_str,
+                    sender_name: clean_name,
+                    sender_fingerprint: fp,
+                    relay_url,
+                    received_at_unix: unix_now(),
+                };
+                let updated_reqs = inner.store.upsert_friend_request(req.clone())?;
+                let _ = inner
+                    .event_tx
+                    .send(CoreEvent::IncomingFriendRequest(req));
+                let _ = inner
+                    .event_tx
+                    .send(CoreEvent::FriendRequestsUpdated(updated_reqs));
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::FriendRequestAck {
+                        already_friends: false,
+                        display_name: my_name,
+                    },
+                )
+                .await?;
+            }
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            Ok(())
+        }
+        ControlMsg::FriendRequestAccepted {
+            display_name,
+            relay_url,
+        } => {
+            let remote_id = conn.remote_id();
+            let remote_id_str = remote_id.to_string();
+            cache_peer_addr_from_conn(&inner, &conn, relay_url.as_deref()).await;
+
+            let friends = inner.store.load_friends()?;
+            if friends.iter().any(|f| f.endpoint_id == remote_id_str) {
+                let updated = inner.store.set_friend_request_state(
+                    &remote_id_str,
+                    Some(true),
+                    Some(true),
+                    relay_url,
+                )?;
+                let _ = inner.event_tx.send(CoreEvent::FriendsUpdated(updated));
+                let _ = inner.event_tx.send(CoreEvent::FriendRequestAccepted {
+                    endpoint_id: remote_id_str,
+                    display_name,
+                });
+            }
+            let my_name = inner.config.read().await.display_name.clone();
+            write_control(&mut ctrl_send, &ControlMsg::Pong { display_name: my_name }).await?;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             Ok(())
         }
         _ => Err(CargaisonError::Protocol("Message initial non supporté".into())),

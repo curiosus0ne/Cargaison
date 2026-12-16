@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use cargaison_core::{
     manifest::inspect_local_paths as core_inspect_paths, AppConfig, CargaisonNode, CoreEvent,
-    FriendEntry, HistoryRecord, IdentityInfo, IncomingFriendOffer, LocalPathSummary, NodeStatus,
-    OfferCreated, TicketPreview, TransferDirection, TransferSnapshot, TransferStatus,
+    FriendEntry, HistoryRecord, IdentityInfo, IncomingFriendOffer, IncomingFriendRequest,
+    LocalPathSummary, NodeStatus, OfferCreated, TicketPreview, TransferDirection, TransferSnapshot,
+    TransferStatus,
 };
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -263,6 +264,45 @@ async fn ping_friend(state: State<'_, AppState>, endpoint_id: String) -> Result<
 }
 
 #[tauri::command]
+async fn list_incoming_friend_requests(
+    state: State<'_, AppState>,
+) -> Result<Vec<IncomingFriendRequest>, String> {
+    state
+        .node()
+        .await?
+        .list_incoming_friend_requests()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn respond_friend_request(
+    state: State<'_, AppState>,
+    sender_id: String,
+    accept: bool,
+    alias: Option<String>,
+) -> Result<Vec<FriendEntry>, String> {
+    state
+        .node()
+        .await?
+        .respond_friend_request(&sender_id, accept, alias)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resend_friend_request(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> Result<bool, String> {
+    state
+        .node()
+        .await?
+        .resend_friend_request(&endpoint_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn open_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     let target = if p.is_file() {
@@ -394,6 +434,30 @@ fn spawn_event_bridge(
                 }
                 CoreEvent::FriendsUpdated(friends) => {
                     let _ = app.emit("friends-updated", friends);
+                }
+                CoreEvent::IncomingFriendRequest(req) => {
+                    let _ = app.emit("incoming-friend-request", req);
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Cargaison — Demande d'ami")
+                        .body(format!("{} souhaite t'ajouter dans Cargaison", req.sender_name))
+                        .show();
+                }
+                CoreEvent::FriendRequestsUpdated(list) => {
+                    let _ = app.emit("friend-requests-updated", list);
+                }
+                CoreEvent::FriendRequestAccepted {
+                    endpoint_id,
+                    display_name,
+                } => {
+                    let _ = app.emit(
+                        "friend-request-accepted",
+                        serde_json::json!({
+                            "endpoint_id": endpoint_id,
+                            "display_name": display_name,
+                        }),
+                    );
                 }
             }
         }
@@ -528,6 +592,9 @@ pub fn run() {
             update_friend,
             remove_friend,
             ping_friend,
+            list_incoming_friend_requests,
+            respond_friend_request,
+            resend_friend_request,
             open_in_explorer,
         ])
         .run(tauri::generate_context!())

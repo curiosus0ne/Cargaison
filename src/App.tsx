@@ -11,9 +11,11 @@ import { UpdateBanner, type UpdateProgress } from "./components/UpdateBanner";
 import type {
   AppConfig,
   FriendEntry,
+  FriendRequestAcceptedEvent,
   HistoryRecord,
   IdentityInfo,
   IncomingFriendOffer,
+  IncomingFriendRequest,
   NodeStatus,
   TransferSnapshot,
 } from "./types";
@@ -39,6 +41,7 @@ export function App() {
   const [transfers, setTransfers] = useState<TransferSnapshot[]>([]);
   const [history, setHistory] = useState<HistoryRecord[]>([]);
   const [incomingOffers, setIncomingOffers] = useState<IncomingFriendOffer[]>([]);
+  const [incomingFriendRequests, setIncomingFriendRequests] = useState<IncomingFriendRequest[]>([]);
   const [preselectedFriendId, setPreselectedFriendId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
@@ -130,7 +133,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [id, st, cfg, fr, tr, hi, off] = await Promise.all([
+      const [id, st, cfg, fr, tr, hi, off, reqs] = await Promise.all([
         api.getIdentity(),
         api.getNodeStatus(),
         api.getConfig(),
@@ -138,6 +141,7 @@ export function App() {
         api.listTransfers(),
         api.listHistory(),
         api.listIncomingOffers(),
+        api.listIncomingFriendRequests(),
       ]);
       setIdentity(id);
       setNodeStatus(st);
@@ -146,6 +150,7 @@ export function App() {
       setTransfers(tr);
       setHistory(hi);
       setIncomingOffers(off);
+      setIncomingFriendRequests(reqs);
     } catch {
       // P2P engine might still be booting on the first 100ms
     }
@@ -162,6 +167,7 @@ export function App() {
         api.getIdentity().then(setIdentity).catch(() => {});
         api.getConfig().then(setConfig).catch(() => {});
         api.listFriends().then(setFriends).catch(() => {});
+        api.listIncomingFriendRequests().then(setIncomingFriendRequests).catch(() => {});
         api.listHistory().then(setHistory).catch(() => {});
       }),
       listen<TransferSnapshot>("transfer-updated", (ev) => {
@@ -185,6 +191,19 @@ export function App() {
       }),
       listen<FriendEntry[]>("friends-updated", (ev) => {
         setFriends(ev.payload);
+      }),
+      listen<IncomingFriendRequest>("incoming-friend-request", (ev) => {
+        setIncomingFriendRequests((prev) => {
+          const filtered = prev.filter((r) => r.sender_id !== ev.payload.sender_id);
+          return [ev.payload, ...filtered];
+        });
+        notify(`${ev.payload.sender_name} t'a envoyé une demande d'ami.`);
+      }),
+      listen<IncomingFriendRequest[]>("friend-requests-updated", (ev) => {
+        setIncomingFriendRequests(ev.payload);
+      }),
+      listen<FriendRequestAcceptedEvent>("friend-request-accepted", (ev) => {
+        notify(`${ev.payload.display_name} a accepté ta demande d'ami !`);
       }),
     ];
 
@@ -229,6 +248,7 @@ export function App() {
           onSelectTab={setTab}
           activeTransfersCount={activeTransfersCount}
           incomingOffersCount={incomingOffers.length}
+          incomingFriendRequestsCount={incomingFriendRequests.length}
           identity={identity}
           appVersion={appVersion}
           onOpenOnboarding={() => setShowOnboarding(true)}
@@ -270,7 +290,9 @@ export function App() {
             <FriendsView
               identity={identity}
               friends={friends}
+              incomingRequests={incomingFriendRequests}
               onFriendsChanged={setFriends}
+              onRequestsChanged={setIncomingFriendRequests}
               onSendToFriend={(friendId) => {
                 setPreselectedFriendId(friendId);
                 setTab("send");
