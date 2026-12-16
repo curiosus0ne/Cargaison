@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SessionCipher;
 use crate::error::{CargaisonError, Result};
-use crate::manifest::{sanitize_relative_path, TransferManifest};
+use crate::manifest::{sanitize_relative_path, FileEntry, TransferManifest};
 use crate::protocol::{
     read_chunk_frame, read_control, write_chunk_frame, write_control, write_stream_end, ChunkFrame,
-    ControlMsg, FileMissingPlan,
+    ControlMsg, FileMissingPlan, CARGAISON_ALPN_V2,
 };
 use crate::resume::{
     preallocate_part_file, read_chunk_at, save_checkpoint_bytes, write_chunk_at, ResumeState,
@@ -39,11 +39,14 @@ pub enum TransferStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ConnectionKind {
+    #[serde(rename = "unknown")]
     Unknown,
+    #[serde(rename = "lan")]
     Lan,
+    #[serde(rename = "direct_p2p")]
     DirectP2P,
+    #[serde(rename = "relay_e2e")]
     RelayE2E,
 }
 
@@ -58,6 +61,7 @@ pub struct TransferSnapshot {
     pub completed_files: usize,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
+    pub verified_bytes: u64,
     pub speed_bps: u64,
     pub speed_history: Vec<u64>,
     pub eta_seconds: Option<u64>,
@@ -133,6 +137,7 @@ pub struct ActiveTransferControl {
 
 pub struct LiveMeter {
     transferred: AtomicU64,
+    verified_bytes: AtomicU64,
     total_bytes: u64,
     speed_bps: AtomicU64,
     completed_files: AtomicU64,
@@ -152,6 +157,7 @@ impl LiveMeter {
     ) -> Self {
         Self {
             transferred: AtomicU64::new(initial_bytes),
+            verified_bytes: AtomicU64::new(0),
             total_bytes,
             speed_bps: AtomicU64::new(0),
             completed_files: AtomicU64::new(0),
@@ -169,6 +175,14 @@ impl LiveMeter {
 
     pub fn set_bytes(&self, val: u64) {
         self.transferred.store(val, Ordering::Relaxed);
+    }
+
+    pub fn add_verified_bytes(&self, delta: u64) {
+        self.verified_bytes.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn set_verified_bytes(&self, val: u64) {
+        self.verified_bytes.store(val, Ordering::Relaxed);
     }
 
     pub fn inc_completed_files(&self) {
@@ -265,19 +279,144 @@ pub fn detect_connection_kind(conn: &Connection) -> ConnectionKind {
     best
 }
 
-/// Fast multi-threaded BLAKE3 file hashing using 4 MiB buffered rayon updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyMode {
+    /// Legacy ALPN v1: full-file linear BLAKE3 over disk contents.
+    FullFileDisk,
+    /// ALPN v2: 2-level BLAKE3 chunk-Merkle root (`blake3(chunk_0_hash || ... || chunk_n_hash)`),
+    /// computed in-flight in RAM during transfer (0 extra disk reads for fresh chunks).
+    StreamingChunkTree,
+}
+
+type ChunkHashTable = Vec<Mutex<Vec<Option<[u8; 32]>>>>;
+
+pub fn detect_verify_mode(conn: &Connection) -> VerifyMode {
+    if conn.alpn() == CARGAISON_ALPN_V2 {
+        VerifyMode::StreamingChunkTree
+    } else {
+        VerifyMode::FullFileDisk
+    }
+}
+
+fn allocate_chunk_hash_table(manifest: &TransferManifest) -> Arc<ChunkHashTable> {
+    Arc::new(
+        manifest
+            .files
+            .iter()
+            .map(|f| Mutex::new(vec![None; f.total_chunks as usize]))
+            .collect(),
+    )
+}
+
+/// Fast multi-threaded BLAKE3 file hashing using 16 MiB buffered rayon updates.
 pub fn hash_file_fast(path: &Path) -> Result<[u8; 32]> {
+    hash_file_with_progress(path, None, None)
+}
+
+/// Multi-threaded BLAKE3 file hashing reporting live byte progress and honouring cancellation.
+pub fn hash_file_with_progress(
+    path: &Path,
+    meter: Option<&LiveMeter>,
+    cancel: Option<&CancellationToken>,
+) -> Result<[u8; 32]> {
     let mut f = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut buf = vec![0u8; 16 * 1024 * 1024];
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CargaisonError::Cancelled);
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update_rayon(&buf[..n]);
+        if let Some(m) = meter {
+            m.add_verified_bytes(n as u64);
+        }
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Combines per-chunk BLAKE3 digests captured in-flight into a 2-level Merkle root.
+/// Any chunk loaded from a prior `.cargaison.resume` session (`None` slot) is hashed from disk on demand.
+fn finalize_chunk_tree_hash(
+    entry: &FileEntry,
+    file: &File,
+    slots: &[Option<[u8; 32]>],
+    meter: &LiveMeter,
+    cancel: &CancellationToken,
+) -> Result<[u8; 32]> {
+    if entry.total_chunks == 0 {
+        return Ok(*blake3::hash(&[]).as_bytes());
+    }
+
+    let mut root = blake3::Hasher::new();
+    let mut fallback_buf: Vec<u8> = Vec::new();
+
+    for chunk_idx in 0..entry.total_chunks {
+        if cancel.is_cancelled() {
+            return Err(CargaisonError::Cancelled);
+        }
+        let offset = chunk_idx * (entry.chunk_size as u64);
+        let plain_len = entry
+            .size_bytes
+            .saturating_sub(offset)
+            .min(entry.chunk_size as u64) as usize;
+
+        if let Some(digest) = slots.get(chunk_idx as usize).copied().flatten() {
+            root.update(&digest);
+        } else {
+            if fallback_buf.len() < plain_len {
+                fallback_buf.resize(entry.chunk_size as usize, 0);
+            }
+            read_chunk_at(file, offset, &mut fallback_buf[..plain_len])?;
+            let mut ch = blake3::Hasher::new();
+            ch.update_rayon(&fallback_buf[..plain_len]);
+            root.update(ch.finalize().as_bytes());
+        }
+        meter.add_verified_bytes(plain_len as u64);
+    }
+
+    Ok(*root.finalize().as_bytes())
+}
+
+/// Renames a `.cargaison.part` file to its final name, retrying briefly on transient Windows file locks.
+fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
+    if to.exists() {
+        for attempt in 0..4 {
+            match std::fs::remove_file(to) {
+                Ok(()) => break,
+                Err(e)
+                    if attempt < 3
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(e) => return Err(CargaisonError::Io(e)),
+            }
+        }
+    }
+
+    for attempt in 0..6 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 5
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(CargaisonError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -353,6 +492,12 @@ pub async fn run_sender_data_phase(
             .collect::<std::io::Result<Vec<_>>>()?,
     );
 
+    let verify_mode = detect_verify_mode(&conn);
+    let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
+        VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),
+        VerifyMode::FullFileDisk => None,
+    };
+
     let queue = Arc::new(tokio::sync::Mutex::new(jobs));
     let worker_cancel = cancel.child_token();
     let mut handles = Vec::with_capacity(effective_streams);
@@ -364,6 +509,8 @@ pub async fn run_sender_data_phase(
         let cipher_c = cipher.clone();
         let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
+        let chunk_hashes_c = chunk_hashes.clone();
+        let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
 
         handles.push(tokio::spawn(async move {
             let mut stream = tokio::select! {
@@ -389,13 +536,34 @@ pub async fn run_sender_data_phase(
                     .clone();
                 let cipher_task = cipher_c.clone();
 
-                let ct = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let mut buf = vec![0u8; job.plain_len as usize];
-                    read_chunk_at(&file_handle, job.offset, &mut buf)?;
-                    cipher_task.encrypt_chunk(&transfer_id, job.file_index, job.chunk_index, &buf)
-                })
-                .await
-                .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+                let (ct, maybe_digest) =
+                    tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<[u8; 32]>)> {
+                        let mut buf = vec![0u8; job.plain_len as usize];
+                        read_chunk_at(&file_handle, job.offset, &mut buf)?;
+                        let digest = if compute_chunk_hash {
+                            Some(*blake3::hash(&buf).as_bytes())
+                        } else {
+                            None
+                        };
+                        let ct = cipher_task.encrypt_chunk(
+                            &transfer_id,
+                            job.file_index,
+                            job.chunk_index,
+                            &buf,
+                        )?;
+                        Ok((ct, digest))
+                    })
+                    .await
+                    .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+
+                if let (Some(digest), Some(table)) = (maybe_digest, chunk_hashes_c.as_ref()) {
+                    if let Some(slot_mutex) = table.get(job.file_index as usize) {
+                        let mut guard = slot_mutex.lock().unwrap();
+                        if let Some(slot) = guard.get_mut(job.chunk_index as usize) {
+                            *slot = Some(digest);
+                        }
+                    }
+                }
 
                 tokio::select! {
                     _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
@@ -466,26 +634,61 @@ pub async fn run_sender_data_phase(
     }
 
     meter.set_status(TransferStatus::Verifying).await;
+    meter.set_verified_bytes(0);
+    meter.set_completed_files(0);
 
-    let paths_owned = source_paths.to_vec();
-    let hashes = tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
-        let mut out = Vec::with_capacity(paths_owned.len());
-        for (idx, p) in paths_owned.iter().enumerate() {
-            let digest = hash_file_fast(p)?;
-            out.push((idx as u32, digest));
+    let hashes = match verify_mode {
+        VerifyMode::StreamingChunkTree => {
+            let manifest_files = manifest.files.clone();
+            let files_h = opened_files.clone();
+            let table_h = chunk_hashes.clone().expect("chunk_hashes present in v2");
+            let meter_h = meter.clone();
+            let cancel_h = cancel.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
+                let mut out = Vec::with_capacity(manifest_files.len());
+                for (idx, entry) in manifest_files.iter().enumerate() {
+                    let digest = {
+                        let slots = table_h[idx].lock().unwrap();
+                        finalize_chunk_tree_hash(entry, &files_h[idx], &slots, &meter_h, &cancel_h)?
+                    };
+                    meter_h.inc_completed_files();
+                    out.push((entry.index, digest));
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| CargaisonError::Protocol(format!("Hash panic: {e}")))??
         }
-        Ok(out)
-    })
-    .await
-    .map_err(|e| CargaisonError::Protocol(format!("Hash panic: {e}")))??;
+        VerifyMode::FullFileDisk => {
+            let paths_owned = source_paths.to_vec();
+            let meter_h = meter.clone();
+            let cancel_h = cancel.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
+                let mut out = Vec::with_capacity(paths_owned.len());
+                for (idx, p) in paths_owned.iter().enumerate() {
+                    let digest = hash_file_with_progress(p, Some(&meter_h), Some(&cancel_h))?;
+                    meter_h.inc_completed_files();
+                    out.push((idx as u32, digest));
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| CargaisonError::Protocol(format!("Hash panic: {e}")))??
+        }
+    };
 
     write_control(&mut ctrl_send, &ControlMsg::FileHashes { hashes }).await?;
     ctrl_send
         .finish()
         .map_err(|e| CargaisonError::Network(e.to_string()))?;
 
-    match read_control(&mut ctrl_recv).await? {
+    let final_msg = tokio::select! {
+        _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
+        res = read_control(&mut ctrl_recv) => res?,
+    };
+    match final_msg {
         ControlMsg::TransferComplete { verified: true, .. } => {
+            meter.set_verified_bytes(manifest.total_bytes);
             meter.set_completed_files(manifest.total_files as u64);
             meter.set_status(TransferStatus::Completed).await;
             conn.close(0u32.into(), b"done");
@@ -511,20 +714,11 @@ struct ReceiverFileTarget {
     chunks_since_flush: AtomicU64,
 }
 
-/// Executes the receiver-side parallel reception, decryption, positional write, resume tracking, and BLAKE3 verification.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_receiver_data_phase(
-    conn: Connection,
-    mut ctrl_send: iroh::endpoint::SendStream,
-    mut ctrl_recv: iroh::endpoint::RecvStream,
+fn prepare_receiver_targets(
     transfer_id: [u8; 16],
     manifest: &TransferManifest,
     dest_dir: &Path,
-    cipher: SessionCipher,
-    stream_count: u8,
-    meter: Arc<LiveMeter>,
-    cancel: CancellationToken,
-) -> Result<PathBuf> {
+) -> Result<(Vec<ReceiverFileTarget>, Vec<FileMissingPlan>, u64, u64)> {
     std::fs::create_dir_all(dest_dir)?;
 
     for dir_rel in &manifest.directories {
@@ -576,6 +770,48 @@ pub async fn run_receiver_data_phase(
         });
     }
 
+    Ok((targets, missing_plan, already_bytes, total_missing_chunks))
+}
+
+/// Executes the receiver-side parallel reception, decryption, positional write, resume tracking, and BLAKE3 verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receiver_data_phase(
+    conn: Connection,
+    mut ctrl_send: iroh::endpoint::SendStream,
+    mut ctrl_recv: iroh::endpoint::RecvStream,
+    transfer_id: [u8; 16],
+    manifest: &TransferManifest,
+    dest_dir: &Path,
+    cipher: SessionCipher,
+    stream_count: u8,
+    meter: Arc<LiveMeter>,
+    cancel: CancellationToken,
+) -> Result<PathBuf> {
+    let verify_mode = detect_verify_mode(&conn);
+
+    let (targets, missing_plan, already_bytes, total_missing_chunks) =
+        match prepare_receiver_targets(transfer_id, manifest, dest_dir) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                let reason = format!(
+                    "Erreur disque chez le destinataire (espace insuffisant ?) : {e}"
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
+                )
+                .await;
+                let _ = ctrl_send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+                return Err(e);
+            }
+        };
+
+    let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
+        VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),
+        VerifyMode::FullFileDisk => None,
+    };
+
     let targets = Arc::new(targets);
     meter.set_bytes(already_bytes);
 
@@ -608,6 +844,8 @@ pub async fn run_receiver_data_phase(
         let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
         let manifest_files = manifest.files.clone();
+        let chunk_hashes_c = chunk_hashes.clone();
+        let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
 
         workers.push(tokio::spawn(async move {
             let mut recv = tokio::select! {
@@ -653,25 +891,42 @@ pub async fn run_receiver_data_phase(
                         let part_file = target.part_file.clone();
                         let cipher_task = cipher_c.clone();
 
-                        tokio::task::spawn_blocking(move || -> Result<()> {
-                            let pt = cipher_task.decrypt_chunk(
-                                &transfer_id,
-                                file_index,
-                                chunk_index,
-                                plain_len,
-                                &ciphertext,
-                            )?;
-                            write_chunk_at(&part_file, offset, &pt)?;
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+                        let maybe_digest =
+                            tokio::task::spawn_blocking(move || -> Result<Option<[u8; 32]>> {
+                                let pt = cipher_task.decrypt_chunk(
+                                    &transfer_id,
+                                    file_index,
+                                    chunk_index,
+                                    plain_len,
+                                    &ciphertext,
+                                )?;
+                                let digest = if compute_chunk_hash {
+                                    Some(*blake3::hash(&pt).as_bytes())
+                                } else {
+                                    None
+                                };
+                                write_chunk_at(&part_file, offset, &pt)?;
+                                Ok(digest)
+                            })
+                            .await
+                            .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+
+                        if let (Some(digest), Some(table)) =
+                            (maybe_digest, chunk_hashes_c.as_ref())
+                        {
+                            if let Some(slot_mutex) = table.get(file_index as usize) {
+                                let mut guard = slot_mutex.lock().unwrap();
+                                if let Some(slot) = guard.get_mut(chunk_index as usize) {
+                                    *slot = Some(digest);
+                                }
+                            }
+                        }
 
                         let flush_payload = {
                             let mut rs = target.resume.lock().unwrap();
                             rs.mark_done(chunk_index);
                             let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count.is_multiple_of(32) {
+                            if count.is_multiple_of(32) || rs.is_complete() {
                                 rs.to_bytes().ok().map(|b| (target.final_path.clone(), b))
                             } else {
                                 None
@@ -740,6 +995,8 @@ pub async fn run_receiver_data_phase(
             write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
         )
         .await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
 
         return if cancel.is_cancelled() {
             Err(CargaisonError::Cancelled)
@@ -749,49 +1006,118 @@ pub async fn run_receiver_data_phase(
     }
 
     meter.set_status(TransferStatus::Verifying).await;
-    let hashes = match read_control(&mut ctrl_recv).await? {
-        ControlMsg::FileHashes { hashes } => hashes,
-        _ => {
-            return Err(CargaisonError::Protocol(
-                "Trame FileHashes attendue".into(),
-            ))
+    meter.set_verified_bytes(0);
+    meter.set_completed_files(0);
+
+    let cancel_remote = cancel.clone();
+    let remote_hashes_fut = async move {
+        let msg = tokio::select! {
+            _ = cancel_remote.cancelled() => return Err(CargaisonError::Cancelled),
+            res = read_control(&mut ctrl_recv) => res?,
+        };
+        match msg {
+            ControlMsg::FileHashes { hashes } => Ok(hashes),
+            ControlMsg::Error { message } => Err(CargaisonError::Network(message)),
+            _ => Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
         }
     };
 
-    let hash_map: HashMap<u32, [u8; 32]> = hashes.into_iter().collect();
-
     let targets_verify = targets.clone();
     let files_verify = manifest.files.clone();
+    let table_verify = chunk_hashes.clone();
     let meter_verify = meter.clone();
+    let cancel_verify = cancel.clone();
 
-    let verify_res = tokio::task::spawn_blocking(move || -> Result<()> {
-        for (idx, entry) in files_verify.iter().enumerate() {
-            let target = &targets_verify[idx];
+    let local_hashes_fut = async move {
+        tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
+            let mut out = Vec::with_capacity(files_verify.len());
+            for (idx, entry) in files_verify.iter().enumerate() {
+                if cancel_verify.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
+                }
+                let target = &targets_verify[idx];
+                target.part_file.sync_data()?;
+                let actual = match verify_mode {
+                    VerifyMode::StreamingChunkTree => {
+                        let table = table_verify.as_ref().expect("chunk_hashes present in v2");
+                        let slots = table[idx].lock().unwrap();
+                        finalize_chunk_tree_hash(
+                            entry,
+                            &target.part_file,
+                            &slots,
+                            &meter_verify,
+                            &cancel_verify,
+                        )?
+                    }
+                    VerifyMode::FullFileDisk => hash_file_with_progress(
+                        &target.part_path,
+                        Some(&meter_verify),
+                        Some(&cancel_verify),
+                    )?,
+                };
+                meter_verify.inc_completed_files();
+                out.push((entry.index, actual));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| CargaisonError::Protocol(format!("Verify panic: {e}")))?
+    };
+
+    let verify_pair = tokio::try_join!(remote_hashes_fut, local_hashes_fut);
+    let (remote_hashes, local_hashes) = match verify_pair {
+        Ok(pair) => pair,
+        Err(e) => {
+            if !matches!(e, CargaisonError::Cancelled) {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    write_control(
+                        &mut ctrl_send,
+                        &ControlMsg::TransferComplete {
+                            verified: false,
+                            error: Some(e.to_string()),
+                        },
+                    ),
+                )
+                .await;
+                let _ = ctrl_send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+            }
+            return Err(e);
+        }
+    };
+
+    let verify_cmp_res: Result<()> = (|| {
+        let hash_map: HashMap<u32, [u8; 32]> = remote_hashes.into_iter().collect();
+        let local_map: HashMap<u32, [u8; 32]> = local_hashes.into_iter().collect();
+        for entry in &manifest.files {
             let expected = hash_map.get(&entry.index).ok_or_else(|| {
                 CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
             })?;
-
-            target.part_file.sync_all()?;
-            let actual = hash_file_fast(&target.part_path)?;
-            if &actual != expected {
+            let actual = local_map.get(&entry.index).ok_or_else(|| {
+                CargaisonError::Protocol(format!("Hash local manquant pour {}", entry.rel_path))
+            })?;
+            if actual != expected {
                 return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
             }
-            meter_verify.inc_completed_files();
         }
         Ok(())
-    })
-    .await
-    .map_err(|e| CargaisonError::Protocol(format!("Verify panic: {e}")))?;
+    })();
 
-    if let Err(e) = verify_res {
-        let _ = write_control(
-            &mut ctrl_send,
-            &ControlMsg::TransferComplete {
-                verified: false,
-                error: Some(e.to_string()),
-            },
+    if let Err(e) = verify_cmp_res {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            write_control(
+                &mut ctrl_send,
+                &ControlMsg::TransferComplete {
+                    verified: false,
+                    error: Some(e.to_string()),
+                },
+            ),
         )
         .await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
         return Err(e);
     }
 
@@ -801,10 +1127,7 @@ pub async fn run_receiver_data_phase(
 
     for target in final_targets {
         drop(target.part_file);
-        if target.final_path.exists() {
-            std::fs::remove_file(&target.final_path)?;
-        }
-        std::fs::rename(&target.part_path, &target.final_path)?;
+        rename_with_retry(&target.part_path, &target.final_path)?;
         let rpath = ResumeState::resume_path(&target.final_path);
         if rpath.exists() {
             let _ = std::fs::remove_file(rpath);
@@ -825,6 +1148,7 @@ pub async fn run_receiver_data_phase(
 
     let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
 
+    meter.set_verified_bytes(manifest.total_bytes);
     meter.set_status(TransferStatus::Completed).await;
 
     let top_name = manifest
@@ -874,6 +1198,7 @@ pub fn spawn_meter_ticker(
             let conn_kind = *meter.connection_kind.read().await;
             let peer_name = meter.peer_name.read().await.clone();
             let completed_files = meter.completed_files.load(Ordering::Relaxed) as usize;
+            let verified_bytes = meter.verified_bytes.load(Ordering::Relaxed);
             let active_streams = meter.active_streams.load(Ordering::Relaxed) as u8;
 
             let maybe_snap = {
@@ -889,6 +1214,7 @@ pub fn spawn_meter_ticker(
                         ctrl.snapshot.status = status;
                         ctrl.snapshot.peer_name = peer_name;
                         ctrl.snapshot.transferred_bytes = transferred_bytes;
+                        ctrl.snapshot.verified_bytes = verified_bytes;
                         ctrl.snapshot.speed_bps = speed_bps;
                         ctrl.snapshot.speed_history = speed_history;
                         ctrl.snapshot.eta_seconds = eta_seconds;
@@ -919,4 +1245,29 @@ pub fn spawn_meter_ticker(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionKind;
+
+    #[test]
+    fn connection_kind_serializes_with_expected_ui_keys() {
+        assert_eq!(
+            serde_json::to_string(&ConnectionKind::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ConnectionKind::Lan).unwrap(),
+            "\"lan\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ConnectionKind::DirectP2P).unwrap(),
+            "\"direct_p2p\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ConnectionKind::RelayE2E).unwrap(),
+            "\"relay_e2e\""
+        );
+    }
 }

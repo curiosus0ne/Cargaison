@@ -288,10 +288,23 @@ async fn test_direct_friend_offer_and_accept() {
         .await
         .unwrap();
 
-    assert_eq!(
-        wait_for_transfer_terminal(&mut rx_a, &send_id, 30).await,
-        TransferStatus::Completed
-    );
+    // Wait until sender also completes (an earlier Failed event may have arrived during pause)
+    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let rem = deadline_a.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx_a.recv())
+            .await
+            .expect("timeout waiting sender completion")
+        {
+            Some(CoreEvent::TransferUpdated(snap)) if snap.id == send_id => {
+                if snap.status == TransferStatus::Completed {
+                    break;
+                }
+            }
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    }
 
     // Confirm receiver finished as well
     let status_b = wait_for_transfer_terminal(&mut rx_b, &offer_id, 30).await;
@@ -374,6 +387,216 @@ async fn test_resume_across_new_ticket_after_drop() {
     assert_eq!(std::fs::read(&final_path).unwrap(), raw);
     assert!(!part_path.exists());
     assert!(!ResumeState::resume_path(&final_path).exists());
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_friend_transfer_pause_and_resume() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let src_file = src_dir.path().join("friend_pause_resume.bin");
+    let mut raw = vec![0u8; 8 * 1024 * 1024];
+    rand::thread_rng().fill_bytes(&mut raw);
+    std::fs::write(&src_file, &raw).unwrap();
+
+    let send_id = node_a
+        .send_to_friend_addr(node_b.endpoint_addr(), vec![src_file], None)
+        .await
+        .unwrap();
+
+    let offer_id = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
+            .await
+            .expect("timeout waiting friend offer")
+        {
+            Some(CoreEvent::IncomingFriendOffer(offer)) => break offer.offer_id,
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    };
+
+    node_b
+        .respond_friend_offer(&offer_id, true, Some(PathBuf::from(dst_dir.path())), None)
+        .await
+        .unwrap();
+
+    // Wait until transfer starts on receiver, then pause immediately
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
+            .await
+            .expect("timeout waiting transfer start")
+        {
+            Some(CoreEvent::TransferUpdated(snap)) if snap.id == offer_id => {
+                assert!(snap.resumable, "Friend transfer must be marked resumable");
+                if snap.status == TransferStatus::Transferring {
+                    let _ = node_b.pause_transfer(&offer_id).await;
+                    break;
+                }
+                if snap.status == TransferStatus::Completed {
+                    // Local loopback finished faster than pause call — verify integrity and pass cleanly
+                    assert_eq!(
+                        std::fs::read(dst_dir.path().join("friend_pause_resume.bin")).unwrap(),
+                        raw
+                    );
+                    node_a.shutdown().await;
+                    node_b.shutdown().await;
+                    return;
+                }
+            }
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    }
+
+    // Wait for Paused (or Completed if it finished just before pause took effect)
+    let paused_or_done = loop {
+        match tokio::time::timeout(Duration::from_secs(15), rx_b.recv())
+            .await
+            .expect("timeout waiting paused")
+        {
+            Some(CoreEvent::TransferUpdated(snap)) if snap.id == offer_id => {
+                if snap.status == TransferStatus::Paused {
+                    break false;
+                }
+                if snap.status == TransferStatus::Completed {
+                    break true;
+                }
+            }
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    };
+
+    if !paused_or_done {
+        let resumed_id = node_b.resume_transfer(&offer_id).await.unwrap();
+        assert_eq!(resumed_id, offer_id);
+        assert_eq!(
+            wait_for_transfer_terminal(&mut rx_b, &offer_id, 30).await,
+            TransferStatus::Completed
+        );
+    }
+
+    // Wait until sender also completes (an earlier Failed event may have arrived during pause)
+    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let rem = deadline_a.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx_a.recv())
+            .await
+            .expect("timeout waiting sender completion")
+        {
+            Some(CoreEvent::TransferUpdated(snap)) if snap.id == send_id => {
+                if snap.status == TransferStatus::Completed {
+                    break;
+                }
+            }
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("friend_pause_resume.bin")).unwrap(),
+        raw
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v2_streaming_verify_empty_small_and_resumed_files() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let bundle_dir = src_dir.path().join("MixBundle");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    let small_bytes = vec![0x5Au8; 300_000];
+    let mut big_bytes = vec![0u8; 5 * 1024 * 1024 + 91];
+    rand::thread_rng().fill_bytes(&mut big_bytes);
+    std::fs::write(bundle_dir.join("empty.bin"), b"").unwrap();
+    std::fs::write(bundle_dir.join("small.bin"), &small_bytes).unwrap();
+    std::fs::write(bundle_dir.join("big.bin"), &big_bytes).unwrap();
+
+    // Pre-populate 1 chunk of big.bin so finalize_chunk_tree_hash exercises both in-flight
+    // chunk hashes and disk fallback for resumed chunks in the same transfer.
+    let (manifest, _) = build_manifest(std::slice::from_ref(&bundle_dir)).unwrap();
+    let big_entry = manifest
+        .files
+        .iter()
+        .find(|f| f.rel_path.ends_with("big.bin"))
+        .unwrap();
+    let out_bundle = dst_dir.path().join("MixBundle");
+    std::fs::create_dir_all(&out_bundle).unwrap();
+    let big_final = out_bundle.join("big.bin");
+    let big_part = ResumeState::part_path(&big_final);
+    let pf = preallocate_part_file(&big_part, big_entry.size_bytes).unwrap();
+    let first_chunk_len = big_entry.chunk_size as usize;
+    write_chunk_at(&pf, 0, &big_bytes[..first_chunk_len]).unwrap();
+    drop(pf);
+
+    let mut rs = ResumeState::new(
+        [0x33u8; 16],
+        &big_entry.rel_path,
+        big_entry.index,
+        big_entry.size_bytes,
+        big_entry.chunk_size,
+        big_entry.total_chunks,
+    );
+    rs.mark_done(0);
+    rs.save_atomic(&big_final).unwrap();
+
+    let offer = node_a
+        .create_ticket_offer(vec![bundle_dir], None, false)
+        .await
+        .unwrap();
+    let recv_id = node_b
+        .receive_from_ticket(offer.ticket.clone(), Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await,
+        TransferStatus::Completed
+    );
+
+    assert_eq!(std::fs::read(out_bundle.join("empty.bin")).unwrap().len(), 0);
+    assert_eq!(std::fs::read(out_bundle.join("small.bin")).unwrap(), small_bytes);
+    assert_eq!(std::fs::read(&big_final).unwrap(), big_bytes);
+    assert!(!big_part.exists());
+    assert!(!ResumeState::resume_path(&big_final).exists());
+
+    let final_snap = node_b
+        .list_transfers()
+        .await
+        .into_iter()
+        .find(|s| s.id == recv_id)
+        .unwrap();
+    assert!(final_snap.verified_blake3);
+    assert_eq!(final_snap.verified_bytes, final_snap.total_bytes);
 
     node_a.shutdown().await;
     node_b.shutdown().await;

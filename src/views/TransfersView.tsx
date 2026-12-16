@@ -120,6 +120,12 @@ export function TransfersView({
                   : t.status === "completed"
                     ? 100
                     : 0;
+              const isVerifying = t.status === "verifying";
+              const verifyPct =
+                t.total_bytes > 0
+                  ? Math.min(100, Math.round((t.verified_bytes / t.total_bytes) * 1000) / 10)
+                  : 100;
+              const barPct = isVerifying ? verifyPct : pct;
               const isSend = t.direction === "send";
               const isRunning =
                 t.status === "transferring" ||
@@ -239,18 +245,37 @@ export function TransfersView({
                             ? "bg-[#27a644]"
                             : t.status === "failed"
                               ? "bg-[#e5484d]"
-                              : "bg-[#5e6ad2]"
+                              : isVerifying
+                                ? "bg-[#828fff]"
+                                : "bg-[#5e6ad2]"
                         }`}
-                        style={{ width: `${pct}%` }}
+                        style={{ width: `${barPct}%` }}
                       />
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono-tabular text-[#8a8f98]">
-                      <span>
-                        {formatBytes(t.transferred_bytes)} / {formatBytes(t.total_bytes)} ({pct}%)
-                      </span>
-                      <span className="text-[#d0d6e0]">
-                        {formatSpeed(t.speed_bps)} · ETA {formatEta(t.eta_seconds)}
-                      </span>
+                      {isVerifying ? (
+                        <>
+                          <span className="text-[#828fff]">
+                            Vérification BLAKE3 : {formatBytes(t.verified_bytes)} /{" "}
+                            {formatBytes(t.total_bytes)} ({verifyPct}%)
+                          </span>
+                          <span className="text-[#d0d6e0]">
+                            {t.completed_files}/{t.total_files} fichier(s)
+                            {t.total_bytes > 0 && t.verified_bytes >= t.total_bytes
+                              ? " · Finalisation…"
+                              : ""}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            {formatBytes(t.transferred_bytes)} / {formatBytes(t.total_bytes)} ({pct}%)
+                          </span>
+                          <span className="text-[#d0d6e0]">
+                            {formatSpeed(t.speed_bps)} · ETA {formatEta(t.eta_seconds)}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 

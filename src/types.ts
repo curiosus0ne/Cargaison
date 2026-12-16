@@ -97,6 +97,7 @@ export interface TransferSnapshot {
   completed_files: number;
   total_bytes: number;
   transferred_bytes: number;
+  verified_bytes: number;
   speed_bps: number;
   speed_history: number[];
   eta_seconds: number | null;

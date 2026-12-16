@@ -114,8 +114,7 @@ impl ResumeState {
                         && legacy.chunk_size == chunk_size
                         && legacy.total_chunks == total_chunks
                         && legacy.bitmap.len() == expected_bitmap_len
-                        && (legacy.transfer_id == transfer_id
-                            || (legacy.file_index == file_index && part_len_ok))
+                        && (legacy.transfer_id == transfer_id || part_len_ok)
                     {
                         return Ok(Self {
                             magic: RESUME_MAGIC_V2,
@@ -158,6 +157,10 @@ impl ResumeState {
         let byte_idx = (chunk_index / 8) as usize;
         let bit_idx = (chunk_index % 8) as u8;
         self.bitmap[byte_idx] |= 1u8 << bit_idx;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        (0..self.total_chunks).all(|idx| self.is_done(idx))
     }
 
     pub fn completed_bytes(&self) -> u64 {
@@ -410,5 +413,19 @@ mod tests {
         assert_eq!(loaded.missing_ranges(), vec![(3, 4)]);
         assert_eq!(loaded.completed_bytes(), 3 * 1024);
         legacy.bitmap.clear();
+    }
+
+    #[test]
+    fn resume_is_complete_tracks_small_and_empty_files() {
+        let empty = ResumeState::new([1u8; 16], "empty.txt", 0, 0, 1024, 0);
+        assert!(empty.is_complete());
+
+        let mut small = ResumeState::new([2u8; 16], "small.bin", 1, 3000, 1024, 3);
+        assert!(!small.is_complete());
+        small.mark_done(0);
+        small.mark_done(1);
+        assert!(!small.is_complete());
+        small.mark_done(2);
+        assert!(small.is_complete());
     }
 }

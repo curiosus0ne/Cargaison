@@ -18,7 +18,7 @@ use crate::crypto::{
 };
 use crate::error::{CargaisonError, Result};
 use crate::manifest::build_manifest;
-use crate::protocol::{read_control, write_control, ControlMsg, CARGAISON_ALPN};
+use crate::protocol::{read_control, write_control, ControlMsg, CARGAISON_ALPN, CARGAISON_ALPN_V2};
 use crate::store::{unix_now, AppConfig, AppStore, FriendEntry, HistoryRecord, TransferDirection};
 use crate::ticket::{FriendCode, TransferTicket};
 use crate::transfer::{
@@ -135,7 +135,7 @@ impl CargaisonNode {
         let endpoint = if local_only {
             Endpoint::builder(presets::Minimal)
                 .secret_key(secret_key)
-                .alpns(vec![CARGAISON_ALPN.to_vec()])
+                .alpns(vec![CARGAISON_ALPN_V2.to_vec(), CARGAISON_ALPN.to_vec()])
                 .transport_config(high_throughput_quic_config())
                 .bind()
                 .await
@@ -143,7 +143,7 @@ impl CargaisonNode {
         } else {
             let ep = Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
-                .alpns(vec![CARGAISON_ALPN.to_vec()])
+                .alpns(vec![CARGAISON_ALPN_V2.to_vec(), CARGAISON_ALPN.to_vec()])
                 .transport_config(high_throughput_quic_config())
                 .bind()
                 .await
@@ -171,6 +171,7 @@ impl CargaisonNode {
             inner: inner.clone(),
         };
         let router = Router::builder(endpoint)
+            .accept(CARGAISON_ALPN_V2, handler.clone())
             .accept(CARGAISON_ALPN, handler)
             .spawn();
         *inner.router.write().await = Some(router);
@@ -313,6 +314,7 @@ impl CargaisonNode {
             completed_files: 0,
             total_bytes: manifest.total_bytes,
             transferred_bytes: 0,
+            verified_bytes: 0,
             speed_bps: 0,
             speed_history: vec![],
             eta_seconds: None,
@@ -385,6 +387,7 @@ impl CargaisonNode {
             completed_files: 0,
             total_bytes: ticket.total_bytes,
             transferred_bytes: 0,
+            verified_bytes: 0,
             speed_bps: 0,
             speed_history: vec![],
             eta_seconds: None,
@@ -477,6 +480,7 @@ impl CargaisonNode {
             completed_files: 0,
             total_bytes: manifest.total_bytes,
             transferred_bytes: 0,
+            verified_bytes: 0,
             speed_bps: 0,
             speed_history: vec![],
             eta_seconds: None,
@@ -502,10 +506,26 @@ impl CargaisonNode {
                 resume_password: clean_pwd_owned,
                 resume_friend_id: Some(friend_endpoint_id),
                 resume_paths: Some(paths),
-                is_ticket_offer: false,
+                is_ticket_offer: true,
             },
         );
         let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+        // Register a resumable offer so the friend can reconnect and resume after pause/drop.
+        let offer = Arc::new(OutgoingTicketOffer {
+            transfer_id,
+            transfer_id_str: transfer_id_str.clone(),
+            transfer_secret,
+            salt,
+            auth_challenge,
+            password_key,
+            requires_password,
+            manifest: manifest.clone(),
+            source_paths: source_paths.clone(),
+            ticket_str: String::new(),
+            cancel_token: cancel_token.clone(),
+        });
+        self.inner.offers.write().await.insert(transfer_id, offer);
 
         let inner = self.inner.clone();
         let tid_clone = transfer_id_str.clone();
@@ -573,6 +593,7 @@ impl CargaisonNode {
             completed_files: 0,
             total_bytes: manifest.total_bytes,
             transferred_bytes: 0,
+            verified_bytes: 0,
             speed_bps: 0,
             speed_history: vec![],
             eta_seconds: None,
@@ -598,10 +619,26 @@ impl CargaisonNode {
                 resume_password: None,
                 resume_friend_id: None,
                 resume_paths: None,
-                is_ticket_offer: false,
+                is_ticket_offer: true,
             },
         );
         let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+        // Register a resumable offer so the friend can reconnect and resume after pause/drop.
+        let offer = Arc::new(OutgoingTicketOffer {
+            transfer_id,
+            transfer_id_str: transfer_id_str.clone(),
+            transfer_secret,
+            salt,
+            auth_challenge,
+            password_key,
+            requires_password,
+            manifest: manifest.clone(),
+            source_paths: source_paths.clone(),
+            ticket_str: String::new(),
+            cancel_token: cancel_token.clone(),
+        });
+        self.inner.offers.write().await.insert(transfer_id, offer);
 
         let inner = self.inner.clone();
         let tid_clone = transfer_id_str.clone();
@@ -949,6 +986,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     stream_count,
                     missing_plan,
                 } => (stream_count, missing_plan),
+                ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
                 _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
             };
 
@@ -1126,6 +1164,25 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             let cancel_token = CancellationToken::new();
             let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
 
+            let mut resume_addr = EndpointAddr::new(remote_id)
+                .with_addrs(conn.paths().iter().map(|p| p.remote_addr().clone()));
+            if let Some(Some(r)) = matched_friend.map(|f| f.relay_url.as_ref()) {
+                if let Ok(url) = RelayUrl::from_str(r) {
+                    resume_addr = resume_addr.with_relay_url(url);
+                }
+            }
+            let resume_ticket = TransferTicket {
+                endpoint_addr: resume_addr,
+                transfer_id,
+                transfer_secret,
+                has_password: requires_password,
+                display_name: manifest.display_name.clone(),
+                total_bytes: manifest.total_bytes,
+                total_files: manifest.total_files,
+            }
+            .encode()
+            .ok();
+
             let snap = TransferSnapshot {
                 id: transfer_id_str.clone(),
                 direction: TransferDirection::Receive,
@@ -1136,6 +1193,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 completed_files: 0,
                 total_bytes: manifest.total_bytes,
                 transferred_bytes: 0,
+                verified_bytes: 0,
                 speed_bps: 0,
                 speed_history: vec![],
                 eta_seconds: None,
@@ -1144,9 +1202,9 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 active_streams: cfg.parallel_streams,
                 encrypted_password: requires_password,
                 verified_blake3: false,
-                resumable: false,
+                resumable: resume_ticket.is_some(),
                 dest_path: Some(dest_dir.to_string_lossy().into_owned()),
-                ticket: None,
+                ticket: resume_ticket.clone(),
                 error: None,
             };
 
@@ -1156,7 +1214,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     snapshot: snap.clone(),
                     cancel_token: cancel_token.clone(),
                     pause_requested: false,
-                    resume_ticket: None,
+                    resume_ticket,
                     resume_dest_dir: Some(dest_dir.clone()),
                     resume_password: decision.password.clone(),
                     resume_friend_id: None,
@@ -1277,6 +1335,49 @@ async fn execute_ticket_receive(
     ))
 }
 
+async fn connect_with_alpn_fallback(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    cancel: &CancellationToken,
+) -> Result<Connection> {
+    let start = Instant::now();
+    let v2_res = tokio::select! {
+        _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
+        res = endpoint.connect(addr.clone(), CARGAISON_ALPN_V2) => res,
+    };
+
+    match v2_res {
+        Ok(conn) => Ok(conn),
+        Err(err) => {
+            if cancel.is_cancelled() {
+                return Err(CargaisonError::Cancelled);
+            }
+            let elapsed = start.elapsed();
+            let err_str = err.to_string();
+            let lower = err_str.to_lowercase();
+            let looks_like_alpn_mismatch = elapsed < Duration::from_secs(4)
+                || lower.contains("alpn")
+                || lower.contains("application")
+                || lower.contains("protocol")
+                || lower.contains("closed")
+                || lower.contains("rejected")
+                || lower.contains("crypto")
+                || lower.contains("handshake");
+
+            if looks_like_alpn_mismatch {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(CargaisonError::Cancelled),
+                    res = endpoint.connect(addr, CARGAISON_ALPN) => {
+                        res.map_err(|e| CargaisonError::Network(e.to_string()))
+                    }
+                }
+            } else {
+                Err(CargaisonError::Network(err_str))
+            }
+        }
+    }
+}
+
 async fn execute_ticket_receive_once(
     inner: Arc<NodeInner>,
     ticket: TransferTicket,
@@ -1284,12 +1385,8 @@ async fn execute_ticket_receive_once(
     password: Option<String>,
     cancel_token: CancellationToken,
 ) -> Result<Option<PathBuf>> {
-    let conn = tokio::select! {
-        _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
-        res = inner.endpoint.connect(ticket.endpoint_addr.clone(), CARGAISON_ALPN) => {
-            res.map_err(|e| CargaisonError::Network(e.to_string()))?
-        }
-    };
+    let conn = connect_with_alpn_fallback(&inner.endpoint, ticket.endpoint_addr.clone(), &cancel_token)
+        .await?;
 
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -1408,12 +1505,7 @@ async fn execute_friend_send(
     source_paths: Vec<PathBuf>,
     cancel_token: CancellationToken,
 ) -> Result<()> {
-    let conn = tokio::select! {
-        _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
-        res = inner.endpoint.connect(addr, CARGAISON_ALPN) => {
-            res.map_err(|e| CargaisonError::Network(e.to_string()))?
-        }
-    };
+    let conn = connect_with_alpn_fallback(&inner.endpoint, addr, &cancel_token).await?;
 
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -1489,6 +1581,7 @@ async fn execute_friend_send(
             stream_count,
             missing_plan,
         } => (stream_count, missing_plan),
+        ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
         _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
     };
 
@@ -1556,6 +1649,7 @@ async fn finalize_transfer_state<T: FinalOutcome>(
                 Ok(out) => {
                     ctrl.snapshot.status = TransferStatus::Completed;
                     ctrl.snapshot.transferred_bytes = ctrl.snapshot.total_bytes;
+                    ctrl.snapshot.verified_bytes = ctrl.snapshot.total_bytes;
                     ctrl.snapshot.completed_files = ctrl.snapshot.total_files;
                     ctrl.snapshot.verified_blake3 = true;
                     ctrl.snapshot.eta_seconds = Some(0);
@@ -1614,6 +1708,11 @@ async fn finalize_transfer_state<T: FinalOutcome>(
     };
 
     if let Some((snap, maybe_hist)) = maybe_record {
+        if snap.status == TransferStatus::Completed {
+            if let Ok(u) = uuid::Uuid::parse_str(&id) {
+                inner.offers.write().await.remove(u.as_bytes());
+            }
+        }
         let _ = inner.event_tx.send(CoreEvent::TransferUpdated(snap));
         if let Some(hist) = maybe_hist {
             if let Ok(list) = inner.store.push_history(hist) {
