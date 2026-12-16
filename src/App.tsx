@@ -8,6 +8,7 @@ import { ONBOARDING_STORAGE_KEY, OnboardingModal } from "./components/Onboarding
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { UpdateBanner, type UpdateProgress } from "./components/UpdateBanner";
+import { UpdateModal } from "./components/UpdateModal";
 import type {
   AppConfig,
   FriendEntry,
@@ -54,10 +55,16 @@ export function App() {
 
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [postponedVersion, setPostponedVersion] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<string | null>(null);
-  const autoCheckedRef = useRef(false);
+  const checkingUpdateRef = useRef(false);
+  const installingUpdateRef = useRef(false);
+  const lastCheckAtRef = useRef<number>(0);
+  const notifiedVersionRef = useRef<string | null>(null);
+  const postponedVersionRef = useRef<string | null>(null);
 
   const notify = useCallback((message: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -69,6 +76,9 @@ export function App() {
 
   const checkForUpdates = useCallback(
     async (silent: boolean) => {
+      if (checkingUpdateRef.current || installingUpdateRef.current) return;
+      checkingUpdateRef.current = true;
+      lastCheckAtRef.current = Date.now();
       setCheckingUpdate(true);
       if (!silent) {
         setUpdateStatusMsg("Recherche de mise à jour sur GitHub…");
@@ -82,13 +92,21 @@ export function App() {
             }
             return update;
           });
-          setDismissedUpdate(false);
           setUpdateStatusMsg(`Nouvelle version v${update.version} disponible.`);
+          if (!silent || update.version !== postponedVersionRef.current) {
+            setDismissedUpdate(false);
+            setShowUpdateModal(true);
+          }
+          if (notifiedVersionRef.current !== update.version) {
+            notifiedVersionRef.current = update.version;
+            api.notifyUpdateAvailable(update.version).catch(() => {});
+          }
           if (!silent) {
             notify(`Nouvelle version v${update.version} disponible !`);
           }
         } else {
           setAvailableUpdate(null);
+          setShowUpdateModal(false);
           setUpdateStatusMsg("Ton application est à jour.");
           if (!silent) {
             notify("Cargaison est déjà à jour.");
@@ -101,6 +119,7 @@ export function App() {
           notify(msg, true);
         }
       } finally {
+        checkingUpdateRef.current = false;
         setCheckingUpdate(false);
       }
     },
@@ -108,7 +127,9 @@ export function App() {
   );
 
   const installAvailableUpdate = useCallback(async () => {
-    if (!availableUpdate) return;
+    if (!availableUpdate || installingUpdateRef.current) return;
+    installingUpdateRef.current = true;
+    setShowUpdateModal(true);
     let total: number | null = null;
     let downloaded = 0;
     setUpdateProgress({ phase: "downloading", downloaded: 0, total: null });
@@ -126,6 +147,7 @@ export function App() {
       });
       await relaunch();
     } catch (err) {
+      installingUpdateRef.current = false;
       setUpdateProgress(null);
       notify(`Échec de la mise à jour : ${String(err)}`, true);
     }
@@ -219,15 +241,35 @@ export function App() {
     };
   }, [refreshAll, notify]);
 
+  const autoCheckEnabled = config?.auto_check_updates ?? false;
+
   useEffect(() => {
-    if (!config || autoCheckedRef.current) return;
-    autoCheckedRef.current = true;
-    if (!config.auto_check_updates) return;
-    const t = setTimeout(() => {
+    if (!config || !autoCheckEnabled) return;
+
+    const startupTimer = window.setTimeout(() => {
       checkForUpdates(true);
-    }, 2500);
-    return () => clearTimeout(t);
-  }, [config, checkForUpdates]);
+    }, 1000);
+
+    const pollInterval = window.setInterval(() => {
+      checkForUpdates(true);
+    }, 5 * 60 * 1000);
+
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastCheckAtRef.current >= 60_000
+      ) {
+        checkForUpdates(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      window.clearTimeout(startupTimer);
+      window.clearInterval(pollInterval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [config !== null, autoCheckEnabled, checkForUpdates]);
 
   const activeTransfersCount = transfers.filter((t) =>
     ["transferring", "connecting", "verifying", "waiting_peer", "waiting_accept"].includes(
@@ -235,11 +277,31 @@ export function App() {
     )
   ).length;
 
+  useEffect(() => {
+    if (
+      availableUpdate &&
+      !updateProgress &&
+      activeTransfersCount === 0 &&
+      config?.auto_install_updates &&
+      availableUpdate.version !== postponedVersion &&
+      !showUpdateModal
+    ) {
+      setShowUpdateModal(true);
+    }
+  }, [
+    availableUpdate,
+    updateProgress,
+    activeTransfersCount,
+    config?.auto_install_updates,
+    postponedVersion,
+    showUpdateModal,
+  ]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#010102] text-[#f7f8f8] overflow-hidden">
       <TitleBar nodeStatus={nodeStatus} />
 
-      {availableUpdate && !dismissedUpdate && (
+      {availableUpdate && !showUpdateModal && !dismissedUpdate && (
         <UpdateBanner
           update={availableUpdate}
           progress={updateProgress}
@@ -327,6 +389,22 @@ export function App() {
           )}
         </main>
       </div>
+
+      {availableUpdate && showUpdateModal && !showOnboarding && (
+        <UpdateModal
+          currentVersion={appVersion}
+          update={availableUpdate}
+          progress={updateProgress}
+          autoInstall={config?.auto_install_updates ?? true}
+          activeTransfersCount={activeTransfersCount}
+          onInstall={installAvailableUpdate}
+          onPostpone={() => {
+            postponedVersionRef.current = availableUpdate.version;
+            setPostponedVersion(availableUpdate.version);
+            setShowUpdateModal(false);
+          }}
+        />
+      )}
 
       {showOnboarding && (
         <OnboardingModal

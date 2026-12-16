@@ -58,4 +58,6 @@ export const api = {
   resendFriendRequest: (endpointId: string) =>
     invoke<boolean>("resend_friend_request", { endpointId }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
+  notifyUpdateAvailable: (version: string) =>
+    invoke<void>("notify_update_available", { version }),
 };

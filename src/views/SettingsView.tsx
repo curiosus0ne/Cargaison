@@ -232,7 +232,7 @@ export function SettingsView({
                 />
               </div>
               <div className="text-[11px] text-[#8a8f98]">
-                Téléchargement et installation directe depuis les Releases GitHub.
+                Vérifie au démarrage et écoute les nouvelles Releases GitHub toutes les 5 minutes.
               </div>
             </div>
             <input
@@ -241,6 +241,31 @@ export function SettingsView({
               checked={draft.auto_check_updates}
               onChange={(e) =>
                 setDraft({ ...draft, auto_check_updates: e.target.checked })
+              }
+              className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
+            />
+          </div>
+
+          <div className="border-t border-[#23252a] pt-3 flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#f7f8f8]">
+                <span>Installer automatiquement les mises à jour détectées</span>
+                <InfoTooltip
+                  side="top"
+                  title="Installation automatique avec compte à rebours"
+                  content="Lorsqu'une nouvelle version est détectée, un pop-up s'affiche avec un compte à rebours de 5 secondes puis installe et redémarre Cargaison automatiquement. Aucun redémarrage n'a lieu tant qu'un transfert est actif."
+                />
+              </div>
+              <div className="text-[11px] text-[#8a8f98]">
+                Démarre automatiquement l'installation après 5 s (mis en attente si un transfert est en cours).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="Installer automatiquement les mises à jour détectées"
+              checked={draft.auto_install_updates}
+              onChange={(e) =>
+                setDraft({ ...draft, auto_install_updates: e.target.checked })
               }
               className="accent-[#5e6ad2] w-4 h-4 cursor-pointer shrink-0"
             />

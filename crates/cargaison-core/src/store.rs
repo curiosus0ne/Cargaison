@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
     #[serde(default)]
     pub verify_blake3_on_disk: bool,
 }
@@ -44,6 +46,7 @@ impl Default for AppConfig {
             enable_mdns: true,
             minimize_to_tray: true,
             auto_check_updates: true,
+            auto_install_updates: true,
             verify_blake3_on_disk: false,
         }
     }
@@ -439,5 +442,20 @@ mod tests {
         let remaining = store.remove_history_item("tx-1", 1000).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "tx-2");
+    }
+
+    #[test]
+    fn legacy_config_defaults_updater_and_blake3_flags() {
+        let json = r#"{
+            "display_name": "Julien",
+            "download_dir": "C:\\Downloads\\Cargaison",
+            "parallel_streams": 8,
+            "enable_mdns": true,
+            "minimize_to_tray": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.auto_check_updates);
+        assert!(cfg.auto_install_updates);
+        assert!(!cfg.verify_blake3_on_disk);
     }
 }

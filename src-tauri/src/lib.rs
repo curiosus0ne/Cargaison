@@ -348,6 +348,19 @@ async fn open_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn notify_update_available(app: AppHandle, version: String) -> Result<(), String> {
+    let _ = app
+        .notification()
+        .builder()
+        .title("Cargaison — Mise à jour disponible")
+        .body(format!(
+            "La version v{version} est disponible et prête à être installée."
+        ))
+        .show();
+    Ok(())
+}
+
 #[cfg(windows)]
 struct SleepKeepAwake {
     tx: std::sync::mpsc::Sender<bool>,
@@ -640,6 +653,7 @@ pub fn run() {
             respond_friend_request,
             resend_friend_request,
             open_in_explorer,
+            notify_update_available,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cargaison");
