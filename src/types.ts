@@ -105,6 +105,7 @@ export interface TransferSnapshot {
   active_streams: number;
   encrypted_password: boolean;
   verified_blake3: boolean;
+  resumable: boolean;
   dest_path: string | null;
   ticket: string | null;
   error: string | null;

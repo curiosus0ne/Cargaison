@@ -196,7 +196,7 @@ export function TransfersView({
                           <span>Pause</span>
                         </button>
                       )}
-                      {t.status === "paused" && t.ticket && (
+                      {(t.status === "paused" || t.status === "failed") && t.resumable && (
                         <button
                           type="button"
                           onClick={() => handleResume(t.id)}

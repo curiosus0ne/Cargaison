@@ -207,7 +207,14 @@ async fn test_resume_after_partial_transfer() {
     write_chunk_at(&pf, 1024 * 1024, &raw[1024 * 1024..2 * 1024 * 1024]).unwrap();
     drop(pf);
 
-    let mut rs = ResumeState::new(tid, 0, entry.size_bytes, entry.chunk_size, entry.total_chunks);
+    let mut rs = ResumeState::new(
+        tid,
+        &entry.rel_path,
+        0,
+        entry.size_bytes,
+        entry.chunk_size,
+        entry.total_chunks,
+    );
     rs.mark_done(0);
     rs.mark_done(1);
     rs.save_atomic(&final_path).unwrap();
@@ -293,6 +300,80 @@ async fn test_direct_friend_offer_and_accept() {
         std::fs::read(dst_dir.path().join("PhotosVacances/plage.raw")).unwrap(),
         img
     );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_resume_across_new_ticket_after_drop() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let src_file = src_dir.path().join("gros_film.mkv");
+    let mut raw = vec![0u8; 5 * 1024 * 1024];
+    rand::thread_rng().fill_bytes(&mut raw);
+    std::fs::write(&src_file, &raw).unwrap();
+
+    let (manifest, _) = build_manifest(std::slice::from_ref(&src_file)).unwrap();
+    let entry = &manifest.files[0];
+
+    // Simulate a dropped previous session (different transfer_id) with 3 of 5 chunks saved
+    let final_path = dst_dir.path().join("gros_film.mkv");
+    let part_path = ResumeState::part_path(&final_path);
+    let pf = preallocate_part_file(&part_path, entry.size_bytes).unwrap();
+    for c in 0..3u64 {
+        let start = (c as usize) * (entry.chunk_size as usize);
+        let end = start + (entry.chunk_size as usize);
+        write_chunk_at(&pf, start as u64, &raw[start..end]).unwrap();
+    }
+    drop(pf);
+
+    let mut old_rs = ResumeState::new(
+        [0x55u8; 16],
+        &entry.rel_path,
+        0,
+        entry.size_bytes,
+        entry.chunk_size,
+        entry.total_chunks,
+    );
+    old_rs.mark_done(0);
+    old_rs.mark_done(1);
+    old_rs.mark_done(2);
+    old_rs.save_atomic(&final_path).unwrap();
+
+    // Brand-new ticket with a brand-new transfer_id must still resume from 3/5 chunks
+    let offer = node_a
+        .create_ticket_offer(vec![src_file], None, false)
+        .await
+        .unwrap();
+
+    let recv_id = node_b
+        .receive_from_ticket(offer.ticket.clone(), Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await,
+        TransferStatus::Completed
+    );
+
+    assert_eq!(std::fs::read(&final_path).unwrap(), raw);
+    assert!(!part_path.exists());
+    assert!(!ResumeState::resume_path(&final_path).exists());
 
     node_a.shutdown().await;
     node_b.shutdown().await;

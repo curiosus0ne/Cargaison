@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -274,14 +275,91 @@ async fn open_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
+struct SleepKeepAwake {
+    tx: std::sync::mpsc::Sender<bool>,
+}
+
+#[cfg(windows)]
+impl SleepKeepAwake {
+    fn new() -> Self {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::Builder::new()
+            .name("cargaison-keep-awake".into())
+            .spawn(move || {
+                let mut active = false;
+                while let Ok(next) = rx.recv() {
+                    if next != active {
+                        active = next;
+                        let flags = if active {
+                            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                        } else {
+                            ES_CONTINUOUS
+                        };
+                        // SAFETY: Win32 SetThreadExecutionState with documented flags on dedicated thread.
+                        unsafe {
+                            SetThreadExecutionState(flags);
+                        }
+                    }
+                }
+                if active {
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS);
+                    }
+                }
+            })
+            .ok();
+        Self { tx }
+    }
+
+    fn set_active(&self, active: bool) {
+        let _ = self.tx.send(active);
+    }
+}
+
+#[cfg(not(windows))]
+struct SleepKeepAwake;
+
+#[cfg(not(windows))]
+impl SleepKeepAwake {
+    fn new() -> Self {
+        Self
+    }
+    fn set_active(&self, _active: bool) {}
+}
+
 fn spawn_event_bridge(
     app: AppHandle,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
 ) {
     tauri::async_runtime::spawn(async move {
+        let keep_awake = SleepKeepAwake::new();
+        let mut active_ids: HashSet<String> = HashSet::new();
+
         while let Some(ev) = rx.recv().await {
             match &ev {
                 CoreEvent::TransferUpdated(snap) => {
+                    let is_busy = matches!(
+                        snap.status,
+                        TransferStatus::Connecting
+                            | TransferStatus::Transferring
+                            | TransferStatus::Verifying
+                            | TransferStatus::WaitingAccept
+                    );
+                    if is_busy {
+                        active_ids.insert(snap.id.clone());
+                    } else {
+                        active_ids.remove(&snap.id);
+                    }
+                    keep_awake.set_active(!active_ids.is_empty());
+
                     let _ = app.emit("transfer-updated", snap);
                     if snap.status == TransferStatus::Completed {
                         let action = match snap.direction {

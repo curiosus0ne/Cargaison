@@ -6,12 +6,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CargaisonError, Result};
 
-const RESUME_MAGIC: [u8; 8] = *b"CRGRSM01";
+const RESUME_MAGIC_V1: [u8; 8] = *b"CRGRSM01";
+const RESUME_MAGIC_V2: [u8; 8] = *b"CRGRSM02";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyResumeStateV1 {
+    magic: [u8; 8],
+    transfer_id: [u8; 16],
+    file_index: u32,
+    file_size: u64,
+    chunk_size: u32,
+    total_chunks: u64,
+    bitmap: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeState {
     pub magic: [u8; 8],
     pub transfer_id: [u8; 16],
+    pub rel_path_hash: [u8; 32],
     pub file_index: u32,
     pub file_size: u64,
     pub chunk_size: u32,
@@ -19,9 +32,14 @@ pub struct ResumeState {
     pub bitmap: Vec<u8>,
 }
 
+pub fn rel_path_digest(rel_path: &str) -> [u8; 32] {
+    *blake3::hash(rel_path.as_bytes()).as_bytes()
+}
+
 impl ResumeState {
     pub fn new(
         transfer_id: [u8; 16],
+        rel_path: &str,
         file_index: u32,
         file_size: u64,
         chunk_size: u32,
@@ -29,8 +47,9 @@ impl ResumeState {
     ) -> Self {
         let byte_len = (total_chunks as usize).div_ceil(8);
         Self {
-            magic: RESUME_MAGIC,
+            magic: RESUME_MAGIC_V2,
             transfer_id,
+            rel_path_hash: rel_path_digest(rel_path),
             file_index,
             file_size,
             chunk_size,
@@ -54,6 +73,7 @@ impl ResumeState {
     pub fn load_or_new(
         final_path: &Path,
         transfer_id: [u8; 16],
+        rel_path: &str,
         file_index: u32,
         file_size: u64,
         chunk_size: u32,
@@ -61,24 +81,60 @@ impl ResumeState {
     ) -> Result<Self> {
         let rpath = Self::resume_path(final_path);
         let ppath = Self::part_path(final_path);
+        let expected_bitmap_len = (total_chunks as usize).div_ceil(8);
+        let expected_digest = rel_path_digest(rel_path);
+
         if rpath.exists() && ppath.exists() {
+            let part_len_ok = std::fs::metadata(&ppath)
+                .map(|m| m.len() == file_size)
+                .unwrap_or(false);
+
             if let Ok(bytes) = std::fs::read(&rpath) {
+                // 1. Try v0.3.1+ format (CRGRSM02) with cross-session path/size matching
                 if let Ok(state) = postcard::from_bytes::<ResumeState>(&bytes) {
-                    if state.magic == RESUME_MAGIC
-                        && state.transfer_id == transfer_id
-                        && state.file_index == file_index
+                    if state.magic == RESUME_MAGIC_V2
                         && state.file_size == file_size
                         && state.chunk_size == chunk_size
                         && state.total_chunks == total_chunks
-                        && state.bitmap.len() == (total_chunks as usize).div_ceil(8)
+                        && state.bitmap.len() == expected_bitmap_len
+                        && (state.transfer_id == transfer_id
+                            || (state.rel_path_hash == expected_digest && part_len_ok))
                     {
-                        return Ok(state);
+                        let mut resumed = state;
+                        resumed.transfer_id = transfer_id;
+                        resumed.file_index = file_index;
+                        return Ok(resumed);
+                    }
+                }
+
+                // 2. Fallback to v0.3.0 format (CRGRSM01) so existing partial downloads resume seamlessly
+                if let Ok(legacy) = postcard::from_bytes::<LegacyResumeStateV1>(&bytes) {
+                    if legacy.magic == RESUME_MAGIC_V1
+                        && legacy.file_size == file_size
+                        && legacy.chunk_size == chunk_size
+                        && legacy.total_chunks == total_chunks
+                        && legacy.bitmap.len() == expected_bitmap_len
+                        && (legacy.transfer_id == transfer_id
+                            || (legacy.file_index == file_index && part_len_ok))
+                    {
+                        return Ok(Self {
+                            magic: RESUME_MAGIC_V2,
+                            transfer_id,
+                            rel_path_hash: expected_digest,
+                            file_index,
+                            file_size,
+                            chunk_size,
+                            total_chunks,
+                            bitmap: legacy.bitmap,
+                        });
                     }
                 }
             }
         }
+
         Ok(Self::new(
             transfer_id,
+            rel_path,
             file_index,
             file_size,
             chunk_size,
@@ -141,21 +197,45 @@ impl ResumeState {
         ranges
     }
 
-    pub fn save_atomic(&self, final_path: &Path) -> Result<()> {
-        let rpath = Self::resume_path(final_path);
-        let mut tmp = rpath.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp_path = PathBuf::from(tmp);
-
-        let bytes = postcard::to_stdvec(self)
-            .map_err(|e| CargaisonError::Serialization(e.to_string()))?;
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_data()?;
-        drop(f);
-        std::fs::rename(&tmp_path, &rpath)?;
-        Ok(())
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        postcard::to_stdvec(self).map_err(|e| CargaisonError::Serialization(e.to_string()))
     }
+
+    pub fn save_atomic(&self, final_path: &Path) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        save_checkpoint_bytes(final_path, &bytes, true)
+    }
+}
+
+pub fn save_checkpoint_bytes(final_path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+    let rpath = ResumeState::resume_path(final_path);
+    let mut tmp = rpath.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+
+    let mut f = File::create(&tmp_path)?;
+    f.write_all(bytes)?;
+    if sync {
+        f.sync_data()?;
+    }
+    drop(f);
+
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, &rpath) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 4
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(CargaisonError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 pub fn preallocate_part_file(part_path: &Path, size_bytes: u64) -> Result<File> {
@@ -262,15 +342,73 @@ mod tests {
         write_chunk_at(&f, 2048, b"chunk2").unwrap();
         drop(f);
 
-        let mut rs = ResumeState::new([1u8; 16], 0, 10 * 1024, 1024, 10);
+        let mut rs = ResumeState::new([1u8; 16], "video.mp4", 0, 10 * 1024, 1024, 10);
         rs.mark_done(0);
         rs.mark_done(1);
         rs.mark_done(5);
         rs.mark_done(9);
         rs.save_atomic(&target).unwrap();
 
-        let loaded = ResumeState::load_or_new(&target, [1u8; 16], 0, 10 * 1024, 1024, 10).unwrap();
+        // Resumes even with a brand-new transfer_id because rel_path + size + part match
+        let loaded = ResumeState::load_or_new(
+            &target,
+            [99u8; 16],
+            "video.mp4",
+            0,
+            10 * 1024,
+            1024,
+            10,
+        )
+        .unwrap();
         assert_eq!(loaded.missing_ranges(), vec![(2, 5), (6, 9)]);
         assert_eq!(loaded.completed_bytes(), 4 * 1024);
+
+        // Different rel_path with new transfer_id must NOT reuse bitmap
+        let other = ResumeState::load_or_new(
+            &target,
+            [88u8; 16],
+            "autre.mp4",
+            0,
+            10 * 1024,
+            1024,
+            10,
+        )
+        .unwrap();
+        assert_eq!(other.completed_bytes(), 0);
+    }
+
+    #[test]
+    fn legacy_v030_resume_file_resumes_across_new_transfer_id() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("archive.zip");
+        let part = ResumeState::part_path(&target);
+        let f = preallocate_part_file(&part, 4 * 1024).unwrap();
+        drop(f);
+
+        let mut legacy = LegacyResumeStateV1 {
+            magic: RESUME_MAGIC_V1,
+            transfer_id: [10u8; 16],
+            file_index: 0,
+            file_size: 4 * 1024,
+            chunk_size: 1024,
+            total_chunks: 4,
+            bitmap: vec![0b0000_0111], // chunks 0, 1, 2 done
+        };
+        let bytes = postcard::to_stdvec(&legacy).unwrap();
+        save_checkpoint_bytes(&target, &bytes, true).unwrap();
+
+        let loaded = ResumeState::load_or_new(
+            &target,
+            [77u8; 16],
+            "archive.zip",
+            0,
+            4 * 1024,
+            1024,
+            4,
+        )
+        .unwrap();
+        assert_eq!(loaded.missing_ranges(), vec![(3, 4)]);
+        assert_eq!(loaded.completed_bytes(), 3 * 1024);
+        legacy.bitmap.clear();
     }
 }

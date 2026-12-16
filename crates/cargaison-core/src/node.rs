@@ -102,7 +102,7 @@ fn high_throughput_quic_config() -> QuicTransportConfig {
         .max_concurrent_bidi_streams(VarInt::from_u32(32))
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(
-            Duration::from_secs(30)
+            Duration::from_secs(120)
                 .try_into()
                 .expect("valid idle timeout"),
         ))
@@ -321,6 +321,7 @@ impl CargaisonNode {
             active_streams: cfg.parallel_streams,
             encrypted_password: requires_password,
             verified_blake3: false,
+            resumable: false,
             dest_path: None,
             ticket: Some(ticket_str.clone()),
             error: None,
@@ -335,6 +336,8 @@ impl CargaisonNode {
                 resume_ticket: None,
                 resume_dest_dir: None,
                 resume_password: None,
+                resume_friend_id: None,
+                resume_paths: None,
                 is_ticket_offer: true,
             },
         );
@@ -390,6 +393,7 @@ impl CargaisonNode {
             active_streams: cfg.parallel_streams,
             encrypted_password: ticket.has_password,
             verified_blake3: false,
+            resumable: true,
             dest_path: Some(target_dir.to_string_lossy().into_owned()),
             ticket: Some(ticket_str.clone()),
             error: None,
@@ -404,6 +408,8 @@ impl CargaisonNode {
                 resume_ticket: Some(ticket_str),
                 resume_dest_dir: Some(target_dir.clone()),
                 resume_password: clean_pwd.clone(),
+                resume_friend_id: None,
+                resume_paths: None,
                 is_ticket_offer: false,
             },
         );
@@ -451,9 +457,10 @@ impl CargaisonNode {
         rand::thread_rng().fill_bytes(&mut salt);
         rand::thread_rng().fill_bytes(&mut auth_challenge);
 
-        let clean_pwd = password.as_deref().filter(|p| !p.is_empty());
-        let requires_password = clean_pwd.is_some();
-        let password_key = derive_session_key(&transfer_secret, &salt, clean_pwd)?;
+        let clean_pwd_owned = password.as_deref().filter(|p| !p.is_empty()).map(str::to_string);
+        let requires_password = clean_pwd_owned.is_some();
+        let password_key =
+            derive_session_key(&transfer_secret, &salt, clean_pwd_owned.as_deref())?;
 
         let transfer_id_str = uuid::Uuid::from_bytes(transfer_id).to_string();
         let cfg = self.inner.config.read().await.clone();
@@ -478,6 +485,7 @@ impl CargaisonNode {
             active_streams: cfg.parallel_streams,
             encrypted_password: requires_password,
             verified_blake3: false,
+            resumable: true,
             dest_path: None,
             ticket: None,
             error: None,
@@ -491,7 +499,9 @@ impl CargaisonNode {
                 pause_requested: false,
                 resume_ticket: None,
                 resume_dest_dir: None,
-                resume_password: None,
+                resume_password: clean_pwd_owned,
+                resume_friend_id: Some(friend_endpoint_id),
+                resume_paths: Some(paths),
                 is_ticket_offer: false,
             },
         );
@@ -571,6 +581,7 @@ impl CargaisonNode {
             active_streams: cfg.parallel_streams,
             encrypted_password: requires_password,
             verified_blake3: false,
+            resumable: false,
             dest_path: None,
             ticket: None,
             error: None,
@@ -585,6 +596,8 @@ impl CargaisonNode {
                 resume_ticket: None,
                 resume_dest_dir: None,
                 resume_password: None,
+                resume_friend_id: None,
+                resume_paths: None,
                 is_ticket_offer: false,
             },
         );
@@ -663,24 +676,36 @@ impl CargaisonNode {
     }
 
     pub async fn resume_transfer(&self, id: &str) -> Result<String> {
-        let (ticket, dest_dir, password) = {
+        let (ticket, dest_dir, password, friend_id, paths) = {
             let guard = self.inner.active_transfers.read().await;
             let ctrl = guard.get(id).ok_or(CargaisonError::OfferNotFound)?;
-            if ctrl.snapshot.status != TransferStatus::Paused {
+            if !matches!(
+                ctrl.snapshot.status,
+                TransferStatus::Paused | TransferStatus::Failed
+            ) {
                 return Err(CargaisonError::Protocol(
-                    "Ce transfert n'est pas en pause".into(),
+                    "Ce transfert ne peut être repris que lorsqu'il est en pause ou en échec"
+                        .into(),
                 ));
             }
             (
                 ctrl.resume_ticket.clone(),
                 ctrl.resume_dest_dir.clone(),
                 ctrl.resume_password.clone(),
+                ctrl.resume_friend_id.clone(),
+                ctrl.resume_paths.clone(),
             )
         };
-        let ticket_str = ticket.ok_or_else(|| {
-            CargaisonError::Protocol("Reprise impossible sans ticket d'origine".into())
-        })?;
-        self.receive_from_ticket(ticket_str, dest_dir, password).await
+
+        if let Some(ticket_str) = ticket {
+            return self.receive_from_ticket(ticket_str, dest_dir, password).await;
+        }
+        if let (Some(fid), Some(p)) = (friend_id, paths) {
+            return self.send_to_friend(fid, p, password).await;
+        }
+        Err(CargaisonError::Protocol(
+            "Reprise impossible pour cette session (demande un nouveau ticket ou relance l'envoi)".into(),
+        ))
     }
 
     pub async fn cancel_transfer(&self, id: &str) -> Result<()> {
@@ -869,6 +894,8 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     },
                 )
                 .await?;
+                let _ = ctrl_send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
                 return Err(CargaisonError::OfferNotFound);
             };
 
@@ -907,6 +934,9 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                         )
                         .await?;
                         if !ok {
+                            let _ = ctrl_send.finish();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                                .await;
                             return Err(CargaisonError::InvalidPassword);
                         }
                     }
@@ -928,6 +958,16 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             } else {
                 receiver_name
             };
+            {
+                let mut guard = inner.active_transfers.write().await;
+                if let Some(ctrl) = guard.get_mut(&offer.transfer_id_str) {
+                    ctrl.snapshot.status = TransferStatus::Transferring;
+                    ctrl.snapshot.error = None;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    ctrl.snapshot.peer_name = peer_display.clone();
+                }
+            }
             let meter = Arc::new(LiveMeter::new(
                 offer.manifest.total_bytes,
                 0,
@@ -1104,6 +1144,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 active_streams: cfg.parallel_streams,
                 encrypted_password: requires_password,
                 verified_blake3: false,
+                resumable: false,
                 dest_path: Some(dest_dir.to_string_lossy().into_owned()),
                 ticket: None,
                 error: None,
@@ -1118,6 +1159,8 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     resume_ticket: None,
                     resume_dest_dir: Some(dest_dir.clone()),
                     resume_password: decision.password.clone(),
+                    resume_friend_id: None,
+                    resume_paths: None,
                     is_ticket_offer: false,
                 },
             );
@@ -1171,6 +1214,70 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
 }
 
 async fn execute_ticket_receive(
+    inner: Arc<NodeInner>,
+    ticket: TransferTicket,
+    dest_dir: PathBuf,
+    password: Option<String>,
+    cancel_token: CancellationToken,
+) -> Result<Option<PathBuf>> {
+    const RETRY_DELAYS_SECS: &[u64] = &[3, 6, 12, 20, 30];
+    let tid_str = uuid::Uuid::from_bytes(ticket.transfer_id).to_string();
+
+    for (attempt, delay) in std::iter::once(&0u64).chain(RETRY_DELAYS_SECS.iter()).enumerate() {
+        if attempt > 0 {
+            let msg = format!(
+                "Reconnexion automatique dans {delay}s (tentative {attempt}/{})…",
+                RETRY_DELAYS_SECS.len()
+            );
+            {
+                let mut guard = inner.active_transfers.write().await;
+                if let Some(ctrl) = guard.get_mut(&tid_str) {
+                    ctrl.snapshot.status = TransferStatus::Connecting;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    ctrl.snapshot.error = Some(msg);
+                    let _ = inner
+                        .event_tx
+                        .send(CoreEvent::TransferUpdated(ctrl.snapshot.clone()));
+                }
+            }
+            tokio::select! {
+                _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_secs(*delay)) => {}
+            }
+            {
+                let mut guard = inner.active_transfers.write().await;
+                if let Some(ctrl) = guard.get_mut(&tid_str) {
+                    ctrl.snapshot.error = None;
+                }
+            }
+        }
+
+        match execute_ticket_receive_once(
+            inner.clone(),
+            ticket.clone(),
+            dest_dir.clone(),
+            password.clone(),
+            cancel_token.clone(),
+        )
+        .await
+        {
+            Ok(out) => return Ok(out),
+            Err(CargaisonError::Network(msg))
+                if !cancel_token.is_cancelled() && attempt < RETRY_DELAYS_SECS.len() =>
+            {
+                tracing::warn!("Transient P2P error on {tid_str}: {msg}; scheduling retry");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(CargaisonError::Network(
+        "Connexion interrompue après plusieurs tentatives de reconnexion".into(),
+    ))
+}
+
+async fn execute_ticket_receive_once(
     inner: Arc<NodeInner>,
     ticket: TransferTicket,
     dest_dir: PathBuf,

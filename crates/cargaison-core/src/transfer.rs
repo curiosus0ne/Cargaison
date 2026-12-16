@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,9 @@ use crate::protocol::{
     read_chunk_frame, read_control, write_chunk_frame, write_control, write_stream_end, ChunkFrame,
     ControlMsg, FileMissingPlan,
 };
-use crate::resume::{preallocate_part_file, read_chunk_at, write_chunk_at, ResumeState};
+use crate::resume::{
+    preallocate_part_file, read_chunk_at, save_checkpoint_bytes, write_chunk_at, ResumeState,
+};
 use crate::store::TransferDirection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +66,7 @@ pub struct TransferSnapshot {
     pub active_streams: u8,
     pub encrypted_password: bool,
     pub verified_blake3: bool,
+    pub resumable: bool,
     pub dest_path: Option<String>,
     pub ticket: Option<String>,
     pub error: Option<String>,
@@ -122,6 +126,8 @@ pub struct ActiveTransferControl {
     pub resume_ticket: Option<String>,
     pub resume_dest_dir: Option<PathBuf>,
     pub resume_password: Option<String>,
+    pub resume_friend_id: Option<String>,
+    pub resume_paths: Option<Vec<PathBuf>>,
     pub is_ticket_offer: bool,
 }
 
@@ -138,7 +144,12 @@ pub struct LiveMeter {
 }
 
 impl LiveMeter {
-    pub fn new(total_bytes: u64, initial_bytes: u64, status: TransferStatus, peer_name: String) -> Self {
+    pub fn new(
+        total_bytes: u64,
+        initial_bytes: u64,
+        status: TransferStatus,
+        peer_name: String,
+    ) -> Self {
         Self {
             transferred: AtomicU64::new(initial_bytes),
             total_bytes,
@@ -184,7 +195,11 @@ impl LiveMeter {
         self.active_streams.store(count as u64, Ordering::Relaxed);
     }
 
-    pub fn sample_tick(&self, prev_bytes: &mut u64, elapsed_secs: f64) -> (u64, u64, Vec<u64>, Option<u64>) {
+    pub fn sample_tick(
+        &self,
+        prev_bytes: &mut u64,
+        elapsed_secs: f64,
+    ) -> (u64, u64, Vec<u64>, Option<u64>) {
         let now_bytes = self.transferred.load(Ordering::Relaxed);
         let delta = now_bytes.saturating_sub(*prev_bytes);
         *prev_bytes = now_bytes;
@@ -250,6 +265,21 @@ pub fn detect_connection_kind(conn: &Connection) -> ConnectionKind {
     best
 }
 
+/// Fast multi-threaded BLAKE3 file hashing using 4 MiB buffered rayon updates.
+pub fn hash_file_fast(path: &Path) -> Result<[u8; 32]> {
+    let mut f = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update_rayon(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 #[derive(Clone)]
 struct ChunkJob {
     file_index: u32,
@@ -276,7 +306,6 @@ pub async fn run_sender_data_phase(
     meter.set_status(TransferStatus::Transferring).await;
     meter.set_connection_kind(detect_connection_kind(&conn)).await;
 
-    // Build chunk work queue only for chunks requested by receiver (supports resume!)
     let mut jobs = VecDeque::new();
     let mut requested_bytes = 0u64;
     let plan_map: HashMap<u32, Vec<(u64, u64)>> = missing_plan
@@ -292,7 +321,10 @@ pub async fn run_sender_data_phase(
             let clamped_end = end.min(entry.total_chunks);
             for c_idx in start..clamped_end {
                 let offset = c_idx * (entry.chunk_size as u64);
-                let plain_len = entry.size_bytes.saturating_sub(offset).min(entry.chunk_size as u64) as u32;
+                let plain_len = entry
+                    .size_bytes
+                    .saturating_sub(offset)
+                    .min(entry.chunk_size as u64) as u32;
                 requested_bytes = requested_bytes.saturating_add(plain_len as u64);
                 jobs.push_back(ChunkJob {
                     file_index: entry.index,
@@ -314,7 +346,6 @@ pub async fn run_sender_data_phase(
     };
     meter.set_active_streams(effective_streams as u8);
 
-    // Open source files read-only once and share handles across worker threads
     let opened_files: Arc<Vec<Arc<File>>> = Arc::new(
         source_paths
             .iter()
@@ -323,6 +354,7 @@ pub async fn run_sender_data_phase(
     );
 
     let queue = Arc::new(tokio::sync::Mutex::new(jobs));
+    let worker_cancel = cancel.child_token();
     let mut handles = Vec::with_capacity(effective_streams);
 
     for _ in 0..effective_streams {
@@ -331,13 +363,13 @@ pub async fn run_sender_data_phase(
         let files_c = opened_files.clone();
         let cipher_c = cipher.clone();
         let meter_c = meter.clone();
-        let cancel_c = cancel.clone();
+        let cancel_c = worker_cancel.clone();
 
         handles.push(tokio::spawn(async move {
-            let mut stream = conn_c
-                .open_uni()
-                .await
-                .map_err(|e| CargaisonError::Network(e.to_string()))?;
+            let mut stream = tokio::select! {
+                _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                res = conn_c.open_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
+            };
 
             loop {
                 if cancel_c.is_cancelled() {
@@ -365,14 +397,17 @@ pub async fn run_sender_data_phase(
                 .await
                 .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
 
-                write_chunk_frame(
-                    &mut stream,
-                    job.file_index,
-                    job.chunk_index,
-                    job.plain_len,
-                    &ct,
-                )
-                .await?;
+                tokio::select! {
+                    _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                    res = write_chunk_frame(
+                        &mut stream,
+                        job.file_index,
+                        job.chunk_index,
+                        job.plain_len,
+                        &ct,
+                    ) => res?,
+                }
+
                 meter_c.add_bytes(job.plain_len as u64);
                 meter_c
                     .set_connection_kind(detect_connection_kind(&conn_c))
@@ -387,9 +422,43 @@ pub async fn run_sender_data_phase(
         }));
     }
 
+    let mut worker_err: Option<CargaisonError> = None;
     for h in handles {
-        h.await
-            .map_err(|e| CargaisonError::Protocol(format!("Join error: {e}")))??;
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(e);
+                    worker_cancel.cancel();
+                }
+            }
+            Err(e) => {
+                if worker_err.is_none() {
+                    worker_err = Some(CargaisonError::Protocol(format!("Join error: {e}")));
+                    worker_cancel.cancel();
+                }
+            }
+        }
+    }
+
+    if let Some(err) = worker_err {
+        if cancel.is_cancelled() {
+            return Err(CargaisonError::Cancelled);
+        }
+        if let CargaisonError::Network(ref msg) = err {
+            if msg.contains("stopped by peer") {
+                if let Ok(Ok(ControlMsg::Error { message })) =
+                    tokio::time::timeout(Duration::from_millis(800), read_control(&mut ctrl_recv))
+                        .await
+                {
+                    return Err(CargaisonError::Network(message));
+                }
+                return Err(CargaisonError::Network(
+                    "Le destinataire a interrompu la réception (pause, mise en veille, erreur disque ou coupure réseau). La reprise conservera les blocs déjà reçus.".into(),
+                ));
+            }
+        }
+        return Err(err);
     }
 
     if cancel.is_cancelled() {
@@ -398,15 +467,12 @@ pub async fn run_sender_data_phase(
 
     meter.set_status(TransferStatus::Verifying).await;
 
-    // Compute exact BLAKE3 hashes of all source files in blocking threadpool
     let paths_owned = source_paths.to_vec();
     let hashes = tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
         let mut out = Vec::with_capacity(paths_owned.len());
         for (idx, p) in paths_owned.iter().enumerate() {
-            let mut f = File::open(p)?;
-            let mut hasher = blake3::Hasher::new();
-            std::io::copy(&mut f, &mut hasher)?;
-            out.push((idx as u32, *hasher.finalize().as_bytes()));
+            let digest = hash_file_fast(p)?;
+            out.push((idx as u32, digest));
         }
         Ok(out)
     })
@@ -428,9 +494,9 @@ pub async fn run_sender_data_phase(
         ControlMsg::TransferComplete {
             verified: false,
             error,
-        } => Err(CargaisonError::Protocol(
-            error.unwrap_or_else(|| "Vérification d'intégrité échouée chez le destinataire".into()),
-        )),
+        } => Err(CargaisonError::Protocol(error.unwrap_or_else(|| {
+            "Vérification d'intégrité échouée chez le destinataire".into()
+        }))),
         _ => Err(CargaisonError::Protocol(
             "Réponse finale inattendue du destinataire".into(),
         )),
@@ -461,7 +527,6 @@ pub async fn run_receiver_data_phase(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dest_dir)?;
 
-    // Recreate full directory hierarchy (including empty directories!)
     for dir_rel in &manifest.directories {
         let clean = sanitize_relative_path(dir_rel)?;
         std::fs::create_dir_all(dest_dir.join(clean))?;
@@ -483,6 +548,7 @@ pub async fn run_receiver_data_phase(
         let resume = ResumeState::load_or_new(
             &final_path,
             transfer_id,
+            &entry.rel_path,
             entry.index,
             entry.size_bytes,
             entry.chunk_size,
@@ -533,14 +599,14 @@ pub async fn run_receiver_data_phase(
     )
     .await?;
 
-    // Accept `effective_streams` unidirectional data streams in parallel
+    let worker_cancel = cancel.child_token();
     let mut workers = Vec::with_capacity(effective_streams as usize);
     for _ in 0..effective_streams {
         let conn_c = conn.clone();
         let targets_c = targets.clone();
         let cipher_c = cipher.clone();
         let meter_c = meter.clone();
-        let cancel_c = cancel.clone();
+        let cancel_c = worker_cancel.clone();
         let manifest_files = manifest.files.clone();
 
         workers.push(tokio::spawn(async move {
@@ -601,13 +667,22 @@ pub async fn run_receiver_data_phase(
                         .await
                         .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
 
-                        {
+                        let flush_payload = {
                             let mut rs = target.resume.lock().unwrap();
                             rs.mark_done(chunk_index);
                             let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
-                            if count % 16 == 0 {
-                                let _ = rs.save_atomic(&target.final_path);
+                            if count.is_multiple_of(32) {
+                                rs.to_bytes().ok().map(|b| (target.final_path.clone(), b))
+                            } else {
+                                None
                             }
+                        };
+
+                        if let Some((fp, bytes)) = flush_payload {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = save_checkpoint_bytes(&fp, &bytes, false);
+                            })
+                            .await;
                         }
 
                         meter_c.add_bytes(plain_len as u64);
@@ -628,26 +703,51 @@ pub async fn run_receiver_data_phase(
             Ok(Err(e)) => {
                 if worker_err.is_none() {
                     worker_err = Some(e);
+                    worker_cancel.cancel();
                 }
             }
             Err(e) => {
                 if worker_err.is_none() {
                     worker_err = Some(CargaisonError::Protocol(format!("Join error: {e}")));
+                    worker_cancel.cancel();
                 }
             }
         }
     }
 
     if let Some(err) = worker_err {
-        // Persist latest resume bitmaps on pause or interruption
-        for t in targets.iter() {
-            let rs = t.resume.lock().unwrap();
-            let _ = rs.save_atomic(&t.final_path);
-        }
-        return Err(err);
+        let snapshots: Vec<(PathBuf, Vec<u8>)> = targets
+            .iter()
+            .filter_map(|t| {
+                let rs = t.resume.lock().unwrap();
+                rs.to_bytes().ok().map(|b| (t.final_path.clone(), b))
+            })
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (fp, bytes) in snapshots {
+                let _ = save_checkpoint_bytes(&fp, &bytes, true);
+            }
+        })
+        .await;
+
+        let reason = if cancel.is_cancelled() {
+            "Transfert mis en pause ou annulé par le destinataire.".to_string()
+        } else {
+            err.to_string()
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
+        )
+        .await;
+
+        return if cancel.is_cancelled() {
+            Err(CargaisonError::Cancelled)
+        } else {
+            Err(err)
+        };
     }
 
-    // Receive BLAKE3 file hashes from sender
     meter.set_status(TransferStatus::Verifying).await;
     let hashes = match read_control(&mut ctrl_recv).await? {
         ControlMsg::FileHashes { hashes } => hashes,
@@ -660,7 +760,6 @@ pub async fn run_receiver_data_phase(
 
     let hash_map: HashMap<u32, [u8; 32]> = hashes.into_iter().collect();
 
-    // Verify BLAKE3 for every file and atomically rename .part -> final
     let targets_verify = targets.clone();
     let files_verify = manifest.files.clone();
     let meter_verify = meter.clone();
@@ -672,14 +771,8 @@ pub async fn run_receiver_data_phase(
                 CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
             })?;
 
-            // Ensure file data is synced before verifying and renaming
             target.part_file.sync_all()?;
-
-            let mut f = File::open(&target.part_path)?;
-            let mut hasher = blake3::Hasher::new();
-            std::io::copy(&mut f, &mut hasher)?;
-            drop(f);
-            let actual = *hasher.finalize().as_bytes();
+            let actual = hash_file_fast(&target.part_path)?;
             if &actual != expected {
                 return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
             }
@@ -702,7 +795,6 @@ pub async fn run_receiver_data_phase(
         return Err(e);
     }
 
-    // Release file handles before Windows rename
     let final_targets = Arc::try_unwrap(targets).map_err(|_| {
         CargaisonError::Protocol("Des descripteurs de fichiers sont encore ouverts".into())
     })?;
@@ -731,12 +823,10 @@ pub async fn run_receiver_data_phase(
         .finish()
         .map_err(|e| CargaisonError::Network(e.to_string()))?;
 
-    // Keep the QUIC connection open until the sender acknowledges TransferComplete and closes it.
     let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
 
     meter.set_status(TransferStatus::Completed).await;
 
-    // Return primary destination path to open in explorer
     let top_name = manifest
         .display_name
         .split(" et ")
