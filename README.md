@@ -9,6 +9,10 @@
 </p>
 
 <p align="center">
+  <strong>Français</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Rust-1.99+-orange?style=flat-square&logo=rust" alt="Rust" />
   <img src="https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/P2P-Iroh%20QUIC-5E6AD2?style=flat-square" alt="Iroh QUIC" />
@@ -39,11 +43,21 @@
 
 ## Téléchargement & Installation (Windows)
 
-1. Télécharge l'installeur **`Cargaison_0.1.0_x64-setup.exe`** depuis la page [**Releases**](https://github.com/curiosus0ne/Cargaison/releases/latest).
-2. Lance l'installeur (installation dans l'espace utilisateur en français ou en anglais, sans droits administrateur requis).
-3. *(Première exécution)* :
-   - **Windows SmartScreen :** l'exécutable n'étant pas signé par un certificat commercial, clique sur *Informations complémentaires* → *Exécuter quand même*.
-   - **Pare-feu Windows :** autorise `cargaison.exe` lorsque Windows le demande afin de bénéficier des transferts directs P2P pleine vitesse.
+Deux formats sont disponibles sur la page [**Releases**](https://github.com/curiosus0ne/Cargaison/releases/latest) :
+
+### Option 1 — Installeur Windows *(Recommandé)*
+- Télécharge **`Cargaison_<version>_x64-setup.exe`**.
+- **Installation automatique des dépendances :** le runtime C++ est lié statiquement dans le binaire et **Microsoft Edge WebView2 Runtime** est embarqué via bootstrapper et installé automatiquement et silencieusement s'il est absent de ton PC.
+- Installation en français ou en anglais dans l'espace utilisateur (sans droits administrateur obligatoires), raccourcis Bureau / Menu Démarrer et mises à jour automatiques intégrées.
+
+### Option 2 — Version Portable *(Sans installation)*
+- Télécharge **`Cargaison_<version>_x64-portable.zip`**, extrais l'archive sur ton PC ou une clé USB, puis lance **`cargaison.exe`**.
+- Grâce au fichier marqueur **`portable.txt`** inclus, Cargaison n'écrit rien dans `%APPDATA%` ni dans le registre Windows : clés, carnet d'amis, paramètres et historique sont stockés dans le dossier local `./data/` et les téléchargements par défaut dans `./downloads/`.
+- *(Prérequis : WebView2 Runtime, déjà présent nativement sur Windows 11 et la grande majorité des PC Windows 10.)*
+
+> **Première exécution sous Windows :**
+> - **SmartScreen :** l'exécutable n'étant pas signé par un certificat commercial, clique sur *Informations complémentaires* → *Exécuter quand même*.
+> - **Pare-feu Windows :** autorise `cargaison.exe` lorsque Windows le demande afin de profiter des transferts directs P2P pleine vitesse.
 
 ---
 
@@ -81,15 +95,15 @@ flowchart LR
 | --- | --- |
 | **Moteur P2P & Réseau** | `rust`, `iroh` 1.7 (QUIC), `iroh-mdns-address-lookup`, `tokio` |
 | **Cryptographie & Intégrité** | `chacha20poly1305` (XChaCha20-Poly1305), `argon2` (Argon2id), `blake3`, `zeroize` |
-| **Application Desktop** | `tauri` v2, Tray Windows, Notifications natives, Drag & Drop chemins disques |
+| **Application Desktop** | `tauri` v2, `tauri-plugin-updater`, Tray Windows, Notifications natives |
 | **Interface Utilisateur** | `react` 19, `typescript`, `tailwindcss` v4, `lucide-react` |
-| **Packaging Windows** | Installeur **NSIS** (`Cargaison_0.1.0_x64-setup.exe`) |
+| **Distribution Windows** | Installeur **NSIS** (avec bootstrapper WebView2) + Archive **Portable ZIP** |
 
 ---
 
 ## Sécurité & Cryptographie
 
-- **Authentification des pairs :** Chaque installation génère une identité persistante Ed25519 (`%APPDATA%\Cargaison\identity.key`). L'empreinte lisible (`XXXX-XXXX-XXXX-XXXX`) permet de vérifier l'identité d'un ami.
+- **Authentification des pairs :** Chaque installation génère une identité persistante Ed25519 (`%APPDATA%\Cargaison\identity.key`, ou `./data/identity.key` en mode portable). L'empreinte lisible (`XXXX-XXXX-XXXX-XXXX`) permet de vérifier l'identité d'un ami.
 - **Confidentialité absolue :** Même lorsqu'un double NAT symétrique impose un passage par un relais Iroh, tout le trafic reste chiffré de bout en bout (TLS 1.3 + XChaCha20-Poly1305 avec nonce unique BLAKE3 et AAD lié au chunk).
 - **Protection disque Windows :** Tous les chemins relatifs reçus sont filtrés contre le path traversal (`..`, chemins absolus, noms réservés `CON`, `NUL`, `PRN`, `COM1`…`LPT9`).
 
@@ -118,11 +132,11 @@ npm exec tsc -- --noEmit
 # Lancer l'application en développement
 npm run tauri dev
 
-# Compiler la release et générer installer\Cargaison_<version>_x64-setup.exe + signature + latest.json
+# Compiler la release et générer installer\Cargaison_<version>_x64-setup.exe + .sig + latest.json + portable.zip
 .\build-installer.ps1
 
 # Publier une nouvelle version complète (synchronise les versions, teste, compile, signe, tagge et crée la Release GitHub)
-.\release.ps1 -Version "0.2.1" -Notes "Description des nouveautés"
+.\release.ps1 -Version "0.3.1" -Notes "Description des nouveautés"
 ```
 
 ## Licence

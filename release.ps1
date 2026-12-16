@@ -53,6 +53,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $exePath = Join-Path $root "installer\Cargaison_${Version}_x64-setup.exe"
 $sigPath = "$exePath.sig"
 $latestPath = Join-Path $root "installer\latest.json"
+$portableZip = Join-Path $root "installer\Cargaison_${Version}_x64-portable.zip"
 
 Write-Host "==> Commit, tag v$Version et push vers GitHub..."
 git add package.json package-lock.json Cargo.lock src-tauri/tauri.conf.json src-tauri/Cargo.toml crates/cargaison-core/Cargo.toml
@@ -66,7 +67,7 @@ git push origin main --tags
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> Publication de la GitHub Release v$Version..."
-gh release create "v$Version" $exePath $sigPath $latestPath --title "Cargaison v$Version" --notes $Notes
+gh release create "v$Version" $exePath $sigPath $portableZip $latestPath --title "Cargaison v$Version" --notes $Notes
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""

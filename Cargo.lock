@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "cargaison"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cargaison-core",
  "serde",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "cargaison-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "blake3",

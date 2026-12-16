@@ -118,7 +118,12 @@ impl AppStore {
                 }
             }
         }
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        if let Some(parent) = self.root.parent() {
+            if parent.join("portable.txt").exists() || parent.join(".portable").exists() {
+                cfg.download_dir = parent.join("downloads").to_string_lossy().into_owned();
+            }
+        }
         self.save_config(&cfg)?;
         Ok(cfg)
     }
@@ -226,4 +231,25 @@ pub fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn portable_mode_uses_local_data_and_downloads_dirs() {
+        let tmp = tempdir().unwrap();
+        std::fs::write(tmp.path().join("portable.txt"), b"portable").unwrap();
+        let data_dir = tmp.path().join("data");
+        let store = AppStore::new(data_dir.clone()).unwrap();
+        let cfg = store.load_config().unwrap();
+
+        assert!(data_dir.join("config.json").exists());
+        assert_eq!(
+            PathBuf::from(&cfg.download_dir),
+            tmp.path().join("downloads")
+        );
+    }
 }

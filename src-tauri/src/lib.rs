@@ -366,6 +366,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn resolve_data_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if exe_dir.join("portable.txt").exists() || exe_dir.join(".portable").exists() {
+        Some(exe_dir.join("data"))
+    } else {
+        None
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let node_cell = Arc::new(OnceCell::new());
@@ -385,8 +394,9 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let cell = node_cell.clone();
 
+            let data_dir = resolve_data_dir();
             tauri::async_runtime::spawn(async move {
-                match CargaisonNode::start(None).await {
+                match CargaisonNode::start(data_dir).await {
                     Ok((node, rx)) => {
                         let status = node.get_node_status().await;
                         let _ = cell.set(node);
