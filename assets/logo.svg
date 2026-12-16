@@ -1,0 +1,27 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191B20"/>
+      <stop offset="100%" stop-color="#0B0C0E"/>
+    </linearGradient>
+    <linearGradient id="topFacet" x1="128" y1="104" x2="384" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B0FF"/>
+      <stop offset="100%" stop-color="#727FE8"/>
+    </linearGradient>
+    <linearGradient id="leftFacet" x1="128" y1="184" x2="256" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6572DF"/>
+      <stop offset="100%" stop-color="#4853B8"/>
+    </linearGradient>
+    <linearGradient id="rightFacet" x1="256" y1="184" x2="384" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#444FA8"/>
+      <stop offset="100%" stop-color="#2D3578"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)" stroke="#34343A" stroke-width="6"/>
+  <path d="M256 108L384 182L256 256L128 182L256 108Z" fill="url(#topFacet)"/>
+  <path d="M128 182L256 256V404L128 330V182Z" fill="url(#leftFacet)"/>
+  <path d="M384 182L256 256V404L384 330V182Z" fill="url(#rightFacet)"/>
+  <path d="M256 108L384 182V330L256 404L128 330V182L256 108Z" stroke="#9EA9FF" stroke-opacity="0.35" stroke-width="4"/>
+  <path d="M128 182L256 256M384 182L256 256M256 256V404" stroke="#0B0C0E" stroke-width="10" stroke-linecap="round"/>
+  <path d="M206 168L256 138L306 168" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

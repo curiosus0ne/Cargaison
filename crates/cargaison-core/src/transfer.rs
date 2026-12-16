@@ -1,0 +1,832 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use iroh::endpoint::Connection;
+use iroh::TransportAddr;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use crate::crypto::SessionCipher;
+use crate::error::{CargaisonError, Result};
+use crate::manifest::{sanitize_relative_path, TransferManifest};
+use crate::protocol::{
+    read_chunk_frame, read_control, write_chunk_frame, write_control, write_stream_end, ChunkFrame,
+    ControlMsg, FileMissingPlan,
+};
+use crate::resume::{preallocate_part_file, read_chunk_at, write_chunk_at, ResumeState};
+use crate::store::TransferDirection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStatus {
+    WaitingPeer,
+    WaitingAccept,
+    Connecting,
+    Transferring,
+    Verifying,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionKind {
+    Unknown,
+    Lan,
+    DirectP2P,
+    RelayE2E,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferSnapshot {
+    pub id: String,
+    pub direction: TransferDirection,
+    pub status: TransferStatus,
+    pub peer_name: String,
+    pub display_name: String,
+    pub total_files: usize,
+    pub completed_files: usize,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bps: u64,
+    pub speed_history: Vec<u64>,
+    pub eta_seconds: Option<u64>,
+    pub connection_kind: ConnectionKind,
+    pub chunk_size: u32,
+    pub active_streams: u8,
+    pub encrypted_password: bool,
+    pub verified_blake3: bool,
+    pub dest_path: Option<String>,
+    pub ticket: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfferCreated {
+    pub transfer_id: String,
+    pub ticket: String,
+    pub manifest: TransferManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingFriendOffer {
+    pub offer_id: String,
+    pub sender_id: String,
+    pub sender_fingerprint: String,
+    pub sender_name: String,
+    pub manifest: TransferManifest,
+    pub requires_password: bool,
+    pub received_at_unix: u64,
+}
+
+pub struct OutgoingTicketOffer {
+    pub transfer_id: [u8; 16],
+    pub transfer_id_str: String,
+    pub transfer_secret: [u8; 32],
+    pub salt: [u8; 16],
+    pub auth_challenge: [u8; 32],
+    pub password_key: [u8; 32],
+    pub requires_password: bool,
+    pub manifest: TransferManifest,
+    pub source_paths: Vec<PathBuf>,
+    pub ticket_str: String,
+    pub cancel_token: CancellationToken,
+}
+
+pub struct PendingFriendDecision {
+    pub accepted: bool,
+    pub dest_dir: Option<PathBuf>,
+    pub password: Option<String>,
+}
+
+pub struct PendingFriendOffer {
+    pub info: IncomingFriendOffer,
+    pub transfer_id: [u8; 16],
+    pub transfer_secret: [u8; 32],
+    pub salt: [u8; 16],
+    pub auth_challenge: [u8; 32],
+    pub decision_tx: oneshot::Sender<PendingFriendDecision>,
+}
+
+pub struct ActiveTransferControl {
+    pub snapshot: TransferSnapshot,
+    pub cancel_token: CancellationToken,
+    pub pause_requested: bool,
+    pub resume_ticket: Option<String>,
+    pub resume_dest_dir: Option<PathBuf>,
+    pub resume_password: Option<String>,
+    pub is_ticket_offer: bool,
+}
+
+pub struct LiveMeter {
+    transferred: AtomicU64,
+    total_bytes: u64,
+    speed_bps: AtomicU64,
+    completed_files: AtomicU64,
+    connection_kind: RwLock<ConnectionKind>,
+    status: RwLock<TransferStatus>,
+    speed_history: Mutex<VecDeque<u64>>,
+    peer_name: RwLock<String>,
+    active_streams: AtomicU64,
+}
+
+impl LiveMeter {
+    pub fn new(total_bytes: u64, initial_bytes: u64, status: TransferStatus, peer_name: String) -> Self {
+        Self {
+            transferred: AtomicU64::new(initial_bytes),
+            total_bytes,
+            speed_bps: AtomicU64::new(0),
+            completed_files: AtomicU64::new(0),
+            connection_kind: RwLock::new(ConnectionKind::Unknown),
+            status: RwLock::new(status),
+            speed_history: Mutex::new(VecDeque::with_capacity(60)),
+            peer_name: RwLock::new(peer_name),
+            active_streams: AtomicU64::new(0),
+        }
+    }
+
+    pub fn add_bytes(&self, delta: u64) {
+        self.transferred.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn set_bytes(&self, val: u64) {
+        self.transferred.store(val, Ordering::Relaxed);
+    }
+
+    pub fn inc_completed_files(&self) {
+        self.completed_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_completed_files(&self, v: u64) {
+        self.completed_files.store(v, Ordering::Relaxed);
+    }
+
+    pub async fn set_status(&self, s: TransferStatus) {
+        *self.status.write().await = s;
+    }
+
+    pub async fn set_peer_name(&self, name: String) {
+        *self.peer_name.write().await = name;
+    }
+
+    pub async fn set_connection_kind(&self, kind: ConnectionKind) {
+        *self.connection_kind.write().await = kind;
+    }
+
+    pub fn set_active_streams(&self, count: u8) {
+        self.active_streams.store(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn sample_tick(&self, prev_bytes: &mut u64, elapsed_secs: f64) -> (u64, u64, Vec<u64>, Option<u64>) {
+        let now_bytes = self.transferred.load(Ordering::Relaxed);
+        let delta = now_bytes.saturating_sub(*prev_bytes);
+        *prev_bytes = now_bytes;
+
+        let inst = if elapsed_secs > 0.001 {
+            (delta as f64 / elapsed_secs) as u64
+        } else {
+            0
+        };
+        let old_ewma = self.speed_bps.load(Ordering::Relaxed);
+        let ewma = if old_ewma == 0 {
+            inst
+        } else {
+            ((old_ewma as f64 * 0.65) + (inst as f64 * 0.35)) as u64
+        };
+        self.speed_bps.store(ewma, Ordering::Relaxed);
+
+        let mut hist = self.speed_history.lock().unwrap();
+        if hist.len() >= 60 {
+            hist.pop_front();
+        }
+        hist.push_back(ewma);
+        let history_vec: Vec<u64> = hist.iter().copied().collect();
+
+        let eta = if ewma > 0 && now_bytes < self.total_bytes {
+            Some((self.total_bytes - now_bytes) / ewma)
+        } else {
+            None
+        };
+
+        (now_bytes, ewma, history_vec, eta)
+    }
+}
+
+pub fn detect_connection_kind(conn: &Connection) -> ConnectionKind {
+    let paths = conn.paths();
+    let mut best = ConnectionKind::Unknown;
+    for path in paths.iter() {
+        if !path.is_selected() {
+            continue;
+        }
+        match path.remote_addr() {
+            TransportAddr::Ip(sock) => {
+                let ip = sock.ip();
+                let is_lan = match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                    }
+                    std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+                };
+                return if is_lan {
+                    ConnectionKind::Lan
+                } else {
+                    ConnectionKind::DirectP2P
+                };
+            }
+            TransportAddr::Relay(_) => {
+                best = ConnectionKind::RelayE2E;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+#[derive(Clone)]
+struct ChunkJob {
+    file_index: u32,
+    chunk_index: u64,
+    offset: u64,
+    plain_len: u32,
+}
+
+/// Executes the sender-side parallel transfer loop after control negotiation (`StartTransfer`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sender_data_phase(
+    conn: Connection,
+    mut ctrl_send: iroh::endpoint::SendStream,
+    mut ctrl_recv: iroh::endpoint::RecvStream,
+    transfer_id: [u8; 16],
+    manifest: &TransferManifest,
+    source_paths: &[PathBuf],
+    cipher: SessionCipher,
+    missing_plan: Vec<FileMissingPlan>,
+    stream_count: u8,
+    meter: Arc<LiveMeter>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    meter.set_status(TransferStatus::Transferring).await;
+    meter.set_connection_kind(detect_connection_kind(&conn)).await;
+
+    // Build chunk work queue only for chunks requested by receiver (supports resume!)
+    let mut jobs = VecDeque::new();
+    let mut requested_bytes = 0u64;
+    let plan_map: HashMap<u32, Vec<(u64, u64)>> = missing_plan
+        .into_iter()
+        .map(|p| (p.file_index, p.ranges))
+        .collect();
+
+    for entry in &manifest.files {
+        let Some(ranges) = plan_map.get(&entry.index) else {
+            continue;
+        };
+        for &(start, end) in ranges {
+            let clamped_end = end.min(entry.total_chunks);
+            for c_idx in start..clamped_end {
+                let offset = c_idx * (entry.chunk_size as u64);
+                let plain_len = entry.size_bytes.saturating_sub(offset).min(entry.chunk_size as u64) as u32;
+                requested_bytes = requested_bytes.saturating_add(plain_len as u64);
+                jobs.push_back(ChunkJob {
+                    file_index: entry.index,
+                    chunk_index: c_idx,
+                    offset,
+                    plain_len,
+                });
+            }
+        }
+    }
+
+    let already_done = manifest.total_bytes.saturating_sub(requested_bytes);
+    meter.set_bytes(already_done);
+
+    let effective_streams = if jobs.is_empty() {
+        1
+    } else {
+        (stream_count as usize).clamp(1, 16).min(jobs.len())
+    };
+    meter.set_active_streams(effective_streams as u8);
+
+    // Open source files read-only once and share handles across worker threads
+    let opened_files: Arc<Vec<Arc<File>>> = Arc::new(
+        source_paths
+            .iter()
+            .map(|p| File::open(p).map(Arc::new))
+            .collect::<std::io::Result<Vec<_>>>()?,
+    );
+
+    let queue = Arc::new(tokio::sync::Mutex::new(jobs));
+    let mut handles = Vec::with_capacity(effective_streams);
+
+    for _ in 0..effective_streams {
+        let conn_c = conn.clone();
+        let queue_c = queue.clone();
+        let files_c = opened_files.clone();
+        let cipher_c = cipher.clone();
+        let meter_c = meter.clone();
+        let cancel_c = cancel.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut stream = conn_c
+                .open_uni()
+                .await
+                .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+            loop {
+                if cancel_c.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
+                }
+                let next_job = {
+                    let mut guard = queue_c.lock().await;
+                    guard.pop_front()
+                };
+                let Some(job) = next_job else {
+                    break;
+                };
+
+                let file_handle = files_c
+                    .get(job.file_index as usize)
+                    .ok_or_else(|| CargaisonError::Protocol("Index de fichier invalide".into()))?
+                    .clone();
+                let cipher_task = cipher_c.clone();
+
+                let ct = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let mut buf = vec![0u8; job.plain_len as usize];
+                    read_chunk_at(&file_handle, job.offset, &mut buf)?;
+                    cipher_task.encrypt_chunk(&transfer_id, job.file_index, job.chunk_index, &buf)
+                })
+                .await
+                .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+
+                write_chunk_frame(
+                    &mut stream,
+                    job.file_index,
+                    job.chunk_index,
+                    job.plain_len,
+                    &ct,
+                )
+                .await?;
+                meter_c.add_bytes(job.plain_len as u64);
+                meter_c
+                    .set_connection_kind(detect_connection_kind(&conn_c))
+                    .await;
+            }
+
+            write_stream_end(&mut stream).await?;
+            stream
+                .finish()
+                .map_err(|e| CargaisonError::Network(e.to_string()))?;
+            Ok::<(), CargaisonError>(())
+        }));
+    }
+
+    for h in handles {
+        h.await
+            .map_err(|e| CargaisonError::Protocol(format!("Join error: {e}")))??;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CargaisonError::Cancelled);
+    }
+
+    meter.set_status(TransferStatus::Verifying).await;
+
+    // Compute exact BLAKE3 hashes of all source files in blocking threadpool
+    let paths_owned = source_paths.to_vec();
+    let hashes = tokio::task::spawn_blocking(move || -> Result<Vec<(u32, [u8; 32])>> {
+        let mut out = Vec::with_capacity(paths_owned.len());
+        for (idx, p) in paths_owned.iter().enumerate() {
+            let mut f = File::open(p)?;
+            let mut hasher = blake3::Hasher::new();
+            std::io::copy(&mut f, &mut hasher)?;
+            out.push((idx as u32, *hasher.finalize().as_bytes()));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| CargaisonError::Protocol(format!("Hash panic: {e}")))??;
+
+    write_control(&mut ctrl_send, &ControlMsg::FileHashes { hashes }).await?;
+    ctrl_send
+        .finish()
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+    match read_control(&mut ctrl_recv).await? {
+        ControlMsg::TransferComplete { verified: true, .. } => {
+            meter.set_completed_files(manifest.total_files as u64);
+            meter.set_status(TransferStatus::Completed).await;
+            conn.close(0u32.into(), b"done");
+            Ok(())
+        }
+        ControlMsg::TransferComplete {
+            verified: false,
+            error,
+        } => Err(CargaisonError::Protocol(
+            error.unwrap_or_else(|| "Vérification d'intégrité échouée chez le destinataire".into()),
+        )),
+        _ => Err(CargaisonError::Protocol(
+            "Réponse finale inattendue du destinataire".into(),
+        )),
+    }
+}
+
+struct ReceiverFileTarget {
+    final_path: PathBuf,
+    part_path: PathBuf,
+    part_file: Arc<File>,
+    resume: Mutex<ResumeState>,
+    chunks_since_flush: AtomicU64,
+}
+
+/// Executes the receiver-side parallel reception, decryption, positional write, resume tracking, and BLAKE3 verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receiver_data_phase(
+    conn: Connection,
+    mut ctrl_send: iroh::endpoint::SendStream,
+    mut ctrl_recv: iroh::endpoint::RecvStream,
+    transfer_id: [u8; 16],
+    manifest: &TransferManifest,
+    dest_dir: &Path,
+    cipher: SessionCipher,
+    stream_count: u8,
+    meter: Arc<LiveMeter>,
+    cancel: CancellationToken,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)?;
+
+    // Recreate full directory hierarchy (including empty directories!)
+    for dir_rel in &manifest.directories {
+        let clean = sanitize_relative_path(dir_rel)?;
+        std::fs::create_dir_all(dest_dir.join(clean))?;
+    }
+
+    let mut targets = Vec::with_capacity(manifest.files.len());
+    let mut missing_plan = Vec::new();
+    let mut already_bytes = 0u64;
+    let mut total_missing_chunks = 0u64;
+
+    for entry in &manifest.files {
+        let clean = sanitize_relative_path(&entry.rel_path)?;
+        let final_path = dest_dir.join(clean);
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let part_path = ResumeState::part_path(&final_path);
+        let resume = ResumeState::load_or_new(
+            &final_path,
+            transfer_id,
+            entry.index,
+            entry.size_bytes,
+            entry.chunk_size,
+            entry.total_chunks,
+        )?;
+        already_bytes = already_bytes.saturating_add(resume.completed_bytes());
+
+        let ranges = resume.missing_ranges();
+        let missing_count: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+        total_missing_chunks = total_missing_chunks.saturating_add(missing_count);
+        if !ranges.is_empty() {
+            missing_plan.push(FileMissingPlan {
+                file_index: entry.index,
+                ranges,
+            });
+        }
+
+        let part_file = Arc::new(preallocate_part_file(&part_path, entry.size_bytes)?);
+        targets.push(ReceiverFileTarget {
+            final_path,
+            part_path,
+            part_file,
+            resume: Mutex::new(resume),
+            chunks_since_flush: AtomicU64::new(0),
+        });
+    }
+
+    let targets = Arc::new(targets);
+    meter.set_bytes(already_bytes);
+
+    let effective_streams = if total_missing_chunks == 0 {
+        1
+    } else {
+        (stream_count as usize)
+            .clamp(1, 16)
+            .min(total_missing_chunks as usize) as u8
+    };
+    meter.set_active_streams(effective_streams);
+    meter.set_status(TransferStatus::Transferring).await;
+    meter.set_connection_kind(detect_connection_kind(&conn)).await;
+
+    write_control(
+        &mut ctrl_send,
+        &ControlMsg::StartTransfer {
+            stream_count: effective_streams,
+            missing_plan,
+        },
+    )
+    .await?;
+
+    // Accept `effective_streams` unidirectional data streams in parallel
+    let mut workers = Vec::with_capacity(effective_streams as usize);
+    for _ in 0..effective_streams {
+        let conn_c = conn.clone();
+        let targets_c = targets.clone();
+        let cipher_c = cipher.clone();
+        let meter_c = meter.clone();
+        let cancel_c = cancel.clone();
+        let manifest_files = manifest.files.clone();
+
+        workers.push(tokio::spawn(async move {
+            let mut recv = tokio::select! {
+                _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                res = conn_c.accept_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
+            };
+
+            loop {
+                if cancel_c.is_cancelled() {
+                    return Err(CargaisonError::Cancelled);
+                }
+                let frame = tokio::select! {
+                    _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
+                    res = read_chunk_frame(&mut recv) => res?,
+                };
+
+                match frame {
+                    ChunkFrame::End => break,
+                    ChunkFrame::Data {
+                        file_index,
+                        chunk_index,
+                        plain_len,
+                        ciphertext,
+                    } => {
+                        let entry = manifest_files.get(file_index as usize).ok_or_else(|| {
+                            CargaisonError::Protocol("Index de fichier invalide reçu".into())
+                        })?;
+                        if chunk_index >= entry.total_chunks {
+                            return Err(CargaisonError::Protocol("Index de bloc hors limites".into()));
+                        }
+                        let offset = chunk_index * (entry.chunk_size as u64);
+                        let expected_len = entry
+                            .size_bytes
+                            .saturating_sub(offset)
+                            .min(entry.chunk_size as u64) as u32;
+                        if plain_len != expected_len {
+                            return Err(CargaisonError::Protocol(
+                                "Longueur de bloc incohérente".into(),
+                            ));
+                        }
+
+                        let target = &targets_c[file_index as usize];
+                        let part_file = target.part_file.clone();
+                        let cipher_task = cipher_c.clone();
+
+                        tokio::task::spawn_blocking(move || -> Result<()> {
+                            let pt = cipher_task.decrypt_chunk(
+                                &transfer_id,
+                                file_index,
+                                chunk_index,
+                                plain_len,
+                                &ciphertext,
+                            )?;
+                            write_chunk_at(&part_file, offset, &pt)?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| CargaisonError::Protocol(format!("Worker panic: {e}")))??;
+
+                        {
+                            let mut rs = target.resume.lock().unwrap();
+                            rs.mark_done(chunk_index);
+                            let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
+                            if count % 16 == 0 {
+                                let _ = rs.save_atomic(&target.final_path);
+                            }
+                        }
+
+                        meter_c.add_bytes(plain_len as u64);
+                        meter_c
+                            .set_connection_kind(detect_connection_kind(&conn_c))
+                            .await;
+                    }
+                }
+            }
+            Ok::<(), CargaisonError>(())
+        }));
+    }
+
+    let mut worker_err: Option<CargaisonError> = None;
+    for w in workers {
+        match w.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if worker_err.is_none() {
+                    worker_err = Some(CargaisonError::Protocol(format!("Join error: {e}")));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = worker_err {
+        // Persist latest resume bitmaps on pause or interruption
+        for t in targets.iter() {
+            let rs = t.resume.lock().unwrap();
+            let _ = rs.save_atomic(&t.final_path);
+        }
+        return Err(err);
+    }
+
+    // Receive BLAKE3 file hashes from sender
+    meter.set_status(TransferStatus::Verifying).await;
+    let hashes = match read_control(&mut ctrl_recv).await? {
+        ControlMsg::FileHashes { hashes } => hashes,
+        _ => {
+            return Err(CargaisonError::Protocol(
+                "Trame FileHashes attendue".into(),
+            ))
+        }
+    };
+
+    let hash_map: HashMap<u32, [u8; 32]> = hashes.into_iter().collect();
+
+    // Verify BLAKE3 for every file and atomically rename .part -> final
+    let targets_verify = targets.clone();
+    let files_verify = manifest.files.clone();
+    let meter_verify = meter.clone();
+
+    let verify_res = tokio::task::spawn_blocking(move || -> Result<()> {
+        for (idx, entry) in files_verify.iter().enumerate() {
+            let target = &targets_verify[idx];
+            let expected = hash_map.get(&entry.index).ok_or_else(|| {
+                CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
+            })?;
+
+            // Ensure file data is synced before verifying and renaming
+            target.part_file.sync_all()?;
+
+            let mut f = File::open(&target.part_path)?;
+            let mut hasher = blake3::Hasher::new();
+            std::io::copy(&mut f, &mut hasher)?;
+            drop(f);
+            let actual = *hasher.finalize().as_bytes();
+            if &actual != expected {
+                return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
+            }
+            meter_verify.inc_completed_files();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| CargaisonError::Protocol(format!("Verify panic: {e}")))?;
+
+    if let Err(e) = verify_res {
+        let _ = write_control(
+            &mut ctrl_send,
+            &ControlMsg::TransferComplete {
+                verified: false,
+                error: Some(e.to_string()),
+            },
+        )
+        .await;
+        return Err(e);
+    }
+
+    // Release file handles before Windows rename
+    let final_targets = Arc::try_unwrap(targets).map_err(|_| {
+        CargaisonError::Protocol("Des descripteurs de fichiers sont encore ouverts".into())
+    })?;
+
+    for target in final_targets {
+        drop(target.part_file);
+        if target.final_path.exists() {
+            std::fs::remove_file(&target.final_path)?;
+        }
+        std::fs::rename(&target.part_path, &target.final_path)?;
+        let rpath = ResumeState::resume_path(&target.final_path);
+        if rpath.exists() {
+            let _ = std::fs::remove_file(rpath);
+        }
+    }
+
+    write_control(
+        &mut ctrl_send,
+        &ControlMsg::TransferComplete {
+            verified: true,
+            error: None,
+        },
+    )
+    .await?;
+    ctrl_send
+        .finish()
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+    // Keep the QUIC connection open until the sender acknowledges TransferComplete and closes it.
+    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+
+    meter.set_status(TransferStatus::Completed).await;
+
+    // Return primary destination path to open in explorer
+    let top_name = manifest
+        .display_name
+        .split(" et ")
+        .next()
+        .unwrap_or(&manifest.display_name);
+    let candidate = dest_dir.join(top_name);
+    if candidate.exists() {
+        Ok(candidate)
+    } else {
+        Ok(dest_dir.to_path_buf())
+    }
+}
+
+pub fn cleanup_incomplete_files(manifest: &TransferManifest, dest_dir: &Path) {
+    for entry in &manifest.files {
+        if let Ok(clean) = sanitize_relative_path(&entry.rel_path) {
+            let final_path = dest_dir.join(clean);
+            let ppath = ResumeState::part_path(&final_path);
+            let rpath = ResumeState::resume_path(&final_path);
+            let _ = std::fs::remove_file(ppath);
+            let _ = std::fs::remove_file(rpath);
+        }
+    }
+}
+
+pub fn spawn_meter_ticker(
+    transfer_id: String,
+    meter: Arc<LiveMeter>,
+    active_map: Arc<RwLock<HashMap<String, ActiveTransferControl>>>,
+    event_tx: mpsc::UnboundedSender<crate::node::CoreEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut prev_bytes = meter.transferred.load(Ordering::Relaxed);
+        let mut last = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(150));
+        loop {
+            ticker.tick().await;
+            let now = Instant::now();
+            let elapsed = now.duration_since(last).as_secs_f64();
+            last = now;
+
+            let (transferred_bytes, speed_bps, speed_history, eta_seconds) =
+                meter.sample_tick(&mut prev_bytes, elapsed);
+            let status = *meter.status.read().await;
+            let conn_kind = *meter.connection_kind.read().await;
+            let peer_name = meter.peer_name.read().await.clone();
+            let completed_files = meter.completed_files.load(Ordering::Relaxed) as usize;
+            let active_streams = meter.active_streams.load(Ordering::Relaxed) as u8;
+
+            let maybe_snap = {
+                let mut guard = active_map.write().await;
+                if let Some(ctrl) = guard.get_mut(&transfer_id) {
+                    if !matches!(
+                        ctrl.snapshot.status,
+                        TransferStatus::Completed
+                            | TransferStatus::Failed
+                            | TransferStatus::Cancelled
+                            | TransferStatus::Paused
+                    ) {
+                        ctrl.snapshot.status = status;
+                        ctrl.snapshot.peer_name = peer_name;
+                        ctrl.snapshot.transferred_bytes = transferred_bytes;
+                        ctrl.snapshot.speed_bps = speed_bps;
+                        ctrl.snapshot.speed_history = speed_history;
+                        ctrl.snapshot.eta_seconds = eta_seconds;
+                        ctrl.snapshot.connection_kind = conn_kind;
+                        ctrl.snapshot.completed_files = completed_files;
+                        ctrl.snapshot.active_streams = active_streams;
+                    }
+                    Some(ctrl.snapshot.clone())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(snap) = maybe_snap {
+                let is_terminal = matches!(
+                    snap.status,
+                    TransferStatus::Completed
+                        | TransferStatus::Failed
+                        | TransferStatus::Cancelled
+                        | TransferStatus::Paused
+                );
+                let _ = event_tx.send(crate::node::CoreEvent::TransferUpdated(snap));
+                if is_terminal {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    })
+}

@@ -1,0 +1,1517 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use iroh::endpoint::{presets, Connection, QuicTransportConfig, VarInt};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use crate::crypto::{
+    compute_auth_proof, derive_session_key, format_fingerprint, verify_auth_proof, SessionCipher,
+};
+use crate::error::{CargaisonError, Result};
+use crate::manifest::build_manifest;
+use crate::protocol::{read_control, write_control, ControlMsg, CARGAISON_ALPN};
+use crate::store::{unix_now, AppConfig, AppStore, FriendEntry, HistoryRecord, TransferDirection};
+use crate::ticket::{FriendCode, TransferTicket};
+use crate::transfer::{
+    cleanup_incomplete_files, detect_connection_kind, run_receiver_data_phase,
+    run_sender_data_phase, spawn_meter_ticker, ActiveTransferControl, ConnectionKind,
+    IncomingFriendOffer, LiveMeter, OfferCreated, OutgoingTicketOffer, PendingFriendDecision,
+    PendingFriendOffer, TransferSnapshot, TransferStatus,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    pub endpoint_id: String,
+    pub fingerprint: String,
+    pub display_name: String,
+    pub friend_code: String,
+    pub relay_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub online: bool,
+    pub relay_connected: bool,
+    pub relay_url: Option<String>,
+    pub direct_addrs_count: usize,
+    pub mdns_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum CoreEvent {
+    TransferUpdated(TransferSnapshot),
+    IncomingFriendOffer(IncomingFriendOffer),
+    NodeStatusChanged(NodeStatus),
+    HistoryUpdated(Vec<HistoryRecord>),
+    FriendsUpdated(Vec<FriendEntry>),
+}
+
+#[derive(Clone)]
+pub struct CargaisonNode {
+    inner: Arc<NodeInner>,
+}
+
+struct NodeInner {
+    endpoint: Endpoint,
+    router: RwLock<Option<Router>>,
+    store: Arc<AppStore>,
+    config: RwLock<AppConfig>,
+    offers: Arc<RwLock<HashMap<[u8; 16], Arc<OutgoingTicketOffer>>>>,
+    active_transfers: Arc<RwLock<HashMap<String, ActiveTransferControl>>>,
+    pending_friend_offers: Arc<RwLock<HashMap<String, PendingFriendOffer>>>,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
+}
+
+#[derive(Clone)]
+struct CargaisonProtocolHandler {
+    inner: Arc<NodeInner>,
+}
+
+impl std::fmt::Debug for CargaisonProtocolHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CargaisonProtocolHandler").finish()
+    }
+}
+
+impl ProtocolHandler for CargaisonProtocolHandler {
+    async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        let inner = self.inner.clone();
+        if let Err(err) = handle_incoming_connection(inner, connection).await {
+            tracing::warn!("Incoming connection handler ended with error: {err}");
+        }
+        Ok(())
+    }
+}
+
+fn high_throughput_quic_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(128 * 1024 * 1024))
+        .send_window(64 * 1024 * 1024)
+        .max_concurrent_uni_streams(VarInt::from_u32(64))
+        .max_concurrent_bidi_streams(VarInt::from_u32(32))
+        .keep_alive_interval(Duration::from_secs(5))
+        .max_idle_timeout(Some(
+            Duration::from_secs(30)
+                .try_into()
+                .expect("valid idle timeout"),
+        ))
+        .build()
+}
+
+impl CargaisonNode {
+    pub async fn start(
+        data_dir: Option<PathBuf>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<CoreEvent>)> {
+        Self::start_internal(data_dir, false).await
+    }
+
+    pub async fn start_local_for_test(
+        data_dir: PathBuf,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<CoreEvent>)> {
+        Self::start_internal(Some(data_dir), true).await
+    }
+
+    async fn start_internal(
+        data_dir: Option<PathBuf>,
+        local_only: bool,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<CoreEvent>)> {
+        let dir = data_dir.unwrap_or_else(AppStore::default_data_dir);
+        let store = Arc::new(AppStore::new(dir)?);
+        let secret_key = store.load_or_create_secret_key()?;
+        let config = store.load_config()?;
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let endpoint = if local_only {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .alpns(vec![CARGAISON_ALPN.to_vec()])
+                .transport_config(high_throughput_quic_config())
+                .bind()
+                .await
+                .map_err(|e| CargaisonError::Network(e.to_string()))?
+        } else {
+            let ep = Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .alpns(vec![CARGAISON_ALPN.to_vec()])
+                .transport_config(high_throughput_quic_config())
+                .bind()
+                .await
+                .map_err(|e| CargaisonError::Network(e.to_string()))?;
+            if config.enable_mdns {
+                if let Ok(mdns) = MdnsAddressLookup::builder().build(ep.id()) {
+                    let _ = ep.address_lookup().map(|al| al.add(mdns));
+                }
+            }
+            ep
+        };
+
+        let inner = Arc::new(NodeInner {
+            endpoint: endpoint.clone(),
+            router: RwLock::new(None),
+            store,
+            config: RwLock::new(config),
+            offers: Arc::new(RwLock::new(HashMap::new())),
+            active_transfers: Arc::new(RwLock::new(HashMap::new())),
+            pending_friend_offers: Arc::new(RwLock::new(HashMap::new())),
+            event_tx,
+        });
+
+        let handler = CargaisonProtocolHandler {
+            inner: inner.clone(),
+        };
+        let router = Router::builder(endpoint)
+            .accept(CARGAISON_ALPN, handler)
+            .spawn();
+        *inner.router.write().await = Some(router);
+
+        let node = Self { inner };
+        if !local_only {
+            node.spawn_status_watcher();
+        }
+        Ok((node, event_rx))
+    }
+
+    fn spawn_status_watcher(&self) {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(4), inner.endpoint.online()).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            loop {
+                let status = build_node_status(&inner).await;
+                let _ = inner.event_tx.send(CoreEvent::NodeStatusChanged(status));
+                ticker.tick().await;
+            }
+        });
+    }
+
+    pub async fn shutdown(&self) {
+        let router = self.inner.router.write().await.take();
+        if let Some(r) = router {
+            let _ = r.shutdown().await;
+        }
+        self.inner.endpoint.close().await;
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.inner.endpoint.addr()
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.inner.endpoint.id()
+    }
+
+    pub async fn get_identity(&self) -> Result<IdentityInfo> {
+        let cfg = self.inner.config.read().await.clone();
+        let addr = self.inner.endpoint.addr();
+        let relay_url = addr.relay_urls().next().map(|u| u.to_string());
+        let fc = FriendCode {
+            endpoint_id: addr.id,
+            display_name: cfg.display_name.clone(),
+            relay_url: relay_url.clone(),
+        };
+        Ok(IdentityInfo {
+            endpoint_id: addr.id.to_string(),
+            fingerprint: format_fingerprint(addr.id.as_bytes()),
+            display_name: cfg.display_name,
+            friend_code: fc.encode()?,
+            relay_url,
+        })
+    }
+
+    pub async fn get_node_status(&self) -> NodeStatus {
+        build_node_status(&self.inner).await
+    }
+
+    pub async fn get_config(&self) -> AppConfig {
+        self.inner.config.read().await.clone()
+    }
+
+    pub async fn update_config(&self, mut next: AppConfig) -> Result<AppConfig> {
+        next.parallel_streams = next.parallel_streams.clamp(1, 16);
+        if next.display_name.trim().is_empty() {
+            next.display_name = "Utilisateur".into();
+        }
+        self.inner.store.save_config(&next)?;
+        *self.inner.config.write().await = next.clone();
+        Ok(next)
+    }
+
+    pub async fn create_ticket_offer(
+        &self,
+        paths: Vec<PathBuf>,
+        password: Option<String>,
+        wait_online: bool,
+    ) -> Result<OfferCreated> {
+        let (manifest, source_paths) = build_manifest(&paths)?;
+        let mut transfer_id = [0u8; 16];
+        let mut transfer_secret = [0u8; 32];
+        let mut salt = [0u8; 16];
+        let mut auth_challenge = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut transfer_id);
+        rand::thread_rng().fill_bytes(&mut transfer_secret);
+        rand::thread_rng().fill_bytes(&mut salt);
+        rand::thread_rng().fill_bytes(&mut auth_challenge);
+
+        let clean_pwd = password.as_deref().filter(|p| !p.is_empty());
+        let requires_password = clean_pwd.is_some();
+        let password_key = derive_session_key(&transfer_secret, &salt, clean_pwd)?;
+
+        if wait_online {
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.inner.endpoint.online()).await;
+        }
+        let endpoint_addr = self.inner.endpoint.addr();
+
+        let ticket = TransferTicket {
+            endpoint_addr,
+            transfer_id,
+            transfer_secret,
+            has_password: requires_password,
+            display_name: manifest.display_name.clone(),
+            total_bytes: manifest.total_bytes,
+            total_files: manifest.total_files,
+        };
+        let ticket_str = ticket.encode()?;
+        let transfer_id_str = uuid::Uuid::from_bytes(transfer_id).to_string();
+        let cancel_token = CancellationToken::new();
+
+        let offer = Arc::new(OutgoingTicketOffer {
+            transfer_id,
+            transfer_id_str: transfer_id_str.clone(),
+            transfer_secret,
+            salt,
+            auth_challenge,
+            password_key,
+            requires_password,
+            manifest: manifest.clone(),
+            source_paths,
+            ticket_str: ticket_str.clone(),
+            cancel_token: cancel_token.clone(),
+        });
+
+        self.inner.offers.write().await.insert(transfer_id, offer);
+
+        let cfg = self.inner.config.read().await.clone();
+        let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+        let snap = TransferSnapshot {
+            id: transfer_id_str.clone(),
+            direction: TransferDirection::Send,
+            status: TransferStatus::WaitingPeer,
+            peer_name: "En attente d'un pair".into(),
+            display_name: manifest.display_name.clone(),
+            total_files: manifest.total_files,
+            completed_files: 0,
+            total_bytes: manifest.total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0,
+            speed_history: vec![],
+            eta_seconds: None,
+            connection_kind: ConnectionKind::Unknown,
+            chunk_size,
+            active_streams: cfg.parallel_streams,
+            encrypted_password: requires_password,
+            verified_blake3: false,
+            dest_path: None,
+            ticket: Some(ticket_str.clone()),
+            error: None,
+        };
+
+        self.inner.active_transfers.write().await.insert(
+            transfer_id_str.clone(),
+            ActiveTransferControl {
+                snapshot: snap.clone(),
+                cancel_token,
+                pause_requested: false,
+                resume_ticket: None,
+                resume_dest_dir: None,
+                resume_password: None,
+                is_ticket_offer: true,
+            },
+        );
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::TransferUpdated(snap));
+
+        Ok(OfferCreated {
+            transfer_id: transfer_id_str,
+            ticket: ticket_str,
+            manifest,
+        })
+    }
+
+    pub fn inspect_ticket(&self, ticket_str: &str) -> Result<crate::ticket::TicketPreview> {
+        let t = TransferTicket::decode(ticket_str)?;
+        Ok(t.preview())
+    }
+
+    pub async fn receive_from_ticket(
+        &self,
+        ticket_str: String,
+        dest_dir: Option<PathBuf>,
+        password: Option<String>,
+    ) -> Result<String> {
+        let ticket = TransferTicket::decode(&ticket_str)?;
+        let cfg = self.inner.config.read().await.clone();
+        let target_dir = dest_dir.unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+        let transfer_id_str = uuid::Uuid::from_bytes(ticket.transfer_id).to_string();
+
+        let clean_pwd = password.filter(|p| !p.is_empty());
+        if ticket.has_password && clean_pwd.is_none() {
+            return Err(CargaisonError::InvalidPassword);
+        }
+
+        let cancel_token = CancellationToken::new();
+        let snap = TransferSnapshot {
+            id: transfer_id_str.clone(),
+            direction: TransferDirection::Receive,
+            status: TransferStatus::Connecting,
+            peer_name: format_fingerprint(ticket.endpoint_addr.id.as_bytes()),
+            display_name: ticket.display_name.clone(),
+            total_files: ticket.total_files,
+            completed_files: 0,
+            total_bytes: ticket.total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0,
+            speed_history: vec![],
+            eta_seconds: None,
+            connection_kind: ConnectionKind::Unknown,
+            chunk_size: 1_048_576,
+            active_streams: cfg.parallel_streams,
+            encrypted_password: ticket.has_password,
+            verified_blake3: false,
+            dest_path: Some(target_dir.to_string_lossy().into_owned()),
+            ticket: Some(ticket_str.clone()),
+            error: None,
+        };
+
+        self.inner.active_transfers.write().await.insert(
+            transfer_id_str.clone(),
+            ActiveTransferControl {
+                snapshot: snap.clone(),
+                cancel_token: cancel_token.clone(),
+                pause_requested: false,
+                resume_ticket: Some(ticket_str),
+                resume_dest_dir: Some(target_dir.clone()),
+                resume_password: clean_pwd.clone(),
+                is_ticket_offer: false,
+            },
+        );
+        let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+        let inner = self.inner.clone();
+        let tid_clone = transfer_id_str.clone();
+        tokio::spawn(async move {
+            let res =
+                execute_ticket_receive(inner.clone(), ticket, target_dir, clean_pwd, cancel_token)
+                    .await;
+            finalize_transfer_state(inner, tid_clone, res).await;
+        });
+
+        Ok(transfer_id_str)
+    }
+
+    pub async fn send_to_friend(
+        &self,
+        friend_endpoint_id: String,
+        paths: Vec<PathBuf>,
+        password: Option<String>,
+    ) -> Result<String> {
+        let eid = EndpointId::from_str(friend_endpoint_id.trim())
+            .map_err(|e| CargaisonError::InvalidTicket(format!("ID ami invalide : {e}")))?;
+        let friends = self.inner.store.load_friends()?;
+        let friend = friends.iter().find(|f| f.endpoint_id == friend_endpoint_id);
+        let peer_label = friend
+            .map(|f| f.alias.clone())
+            .unwrap_or_else(|| format_fingerprint(eid.as_bytes()));
+        let mut addr = EndpointAddr::new(eid);
+        if let Some(Some(r)) = friend.map(|f| f.relay_url.as_ref()) {
+            if let Ok(url) = RelayUrl::from_str(r) {
+                addr = addr.with_relay_url(url);
+            }
+        }
+
+        let (manifest, source_paths) = build_manifest(&paths)?;
+        let mut transfer_id = [0u8; 16];
+        let mut transfer_secret = [0u8; 32];
+        let mut salt = [0u8; 16];
+        let mut auth_challenge = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut transfer_id);
+        rand::thread_rng().fill_bytes(&mut transfer_secret);
+        rand::thread_rng().fill_bytes(&mut salt);
+        rand::thread_rng().fill_bytes(&mut auth_challenge);
+
+        let clean_pwd = password.as_deref().filter(|p| !p.is_empty());
+        let requires_password = clean_pwd.is_some();
+        let password_key = derive_session_key(&transfer_secret, &salt, clean_pwd)?;
+
+        let transfer_id_str = uuid::Uuid::from_bytes(transfer_id).to_string();
+        let cfg = self.inner.config.read().await.clone();
+        let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+        let cancel_token = CancellationToken::new();
+
+        let snap = TransferSnapshot {
+            id: transfer_id_str.clone(),
+            direction: TransferDirection::Send,
+            status: TransferStatus::Connecting,
+            peer_name: peer_label,
+            display_name: manifest.display_name.clone(),
+            total_files: manifest.total_files,
+            completed_files: 0,
+            total_bytes: manifest.total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0,
+            speed_history: vec![],
+            eta_seconds: None,
+            connection_kind: ConnectionKind::Unknown,
+            chunk_size,
+            active_streams: cfg.parallel_streams,
+            encrypted_password: requires_password,
+            verified_blake3: false,
+            dest_path: None,
+            ticket: None,
+            error: None,
+        };
+
+        self.inner.active_transfers.write().await.insert(
+            transfer_id_str.clone(),
+            ActiveTransferControl {
+                snapshot: snap.clone(),
+                cancel_token: cancel_token.clone(),
+                pause_requested: false,
+                resume_ticket: None,
+                resume_dest_dir: None,
+                resume_password: None,
+                is_ticket_offer: false,
+            },
+        );
+        let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+        let inner = self.inner.clone();
+        let tid_clone = transfer_id_str.clone();
+        tokio::spawn(async move {
+            let res = execute_friend_send(
+                inner.clone(),
+                addr,
+                transfer_id,
+                transfer_secret,
+                salt,
+                auth_challenge,
+                password_key,
+                requires_password,
+                manifest,
+                source_paths,
+                cancel_token,
+            )
+            .await;
+            finalize_transfer_state(inner, tid_clone, res).await;
+        });
+
+        Ok(transfer_id_str)
+    }
+
+    pub async fn send_to_friend_addr(
+        &self,
+        addr: EndpointAddr,
+        paths: Vec<PathBuf>,
+        password: Option<String>,
+    ) -> Result<String> {
+        let friends = self.inner.store.load_friends()?;
+        let eid_str = addr.id.to_string();
+        let peer_label = friends
+            .iter()
+            .find(|f| f.endpoint_id == eid_str)
+            .map(|f| f.alias.clone())
+            .unwrap_or_else(|| format_fingerprint(addr.id.as_bytes()));
+
+        let (manifest, source_paths) = build_manifest(&paths)?;
+        let mut transfer_id = [0u8; 16];
+        let mut transfer_secret = [0u8; 32];
+        let mut salt = [0u8; 16];
+        let mut auth_challenge = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut transfer_id);
+        rand::thread_rng().fill_bytes(&mut transfer_secret);
+        rand::thread_rng().fill_bytes(&mut salt);
+        rand::thread_rng().fill_bytes(&mut auth_challenge);
+
+        let clean_pwd = password.as_deref().filter(|p| !p.is_empty());
+        let requires_password = clean_pwd.is_some();
+        let password_key = derive_session_key(&transfer_secret, &salt, clean_pwd)?;
+
+        let transfer_id_str = uuid::Uuid::from_bytes(transfer_id).to_string();
+        let cfg = self.inner.config.read().await.clone();
+        let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+        let cancel_token = CancellationToken::new();
+
+        let snap = TransferSnapshot {
+            id: transfer_id_str.clone(),
+            direction: TransferDirection::Send,
+            status: TransferStatus::Connecting,
+            peer_name: peer_label,
+            display_name: manifest.display_name.clone(),
+            total_files: manifest.total_files,
+            completed_files: 0,
+            total_bytes: manifest.total_bytes,
+            transferred_bytes: 0,
+            speed_bps: 0,
+            speed_history: vec![],
+            eta_seconds: None,
+            connection_kind: ConnectionKind::Unknown,
+            chunk_size,
+            active_streams: cfg.parallel_streams,
+            encrypted_password: requires_password,
+            verified_blake3: false,
+            dest_path: None,
+            ticket: None,
+            error: None,
+        };
+
+        self.inner.active_transfers.write().await.insert(
+            transfer_id_str.clone(),
+            ActiveTransferControl {
+                snapshot: snap.clone(),
+                cancel_token: cancel_token.clone(),
+                pause_requested: false,
+                resume_ticket: None,
+                resume_dest_dir: None,
+                resume_password: None,
+                is_ticket_offer: false,
+            },
+        );
+        let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+        let inner = self.inner.clone();
+        let tid_clone = transfer_id_str.clone();
+        tokio::spawn(async move {
+            let res = execute_friend_send(
+                inner.clone(),
+                addr,
+                transfer_id,
+                transfer_secret,
+                salt,
+                auth_challenge,
+                password_key,
+                requires_password,
+                manifest,
+                source_paths,
+                cancel_token,
+            )
+            .await;
+            finalize_transfer_state(inner, tid_clone, res).await;
+        });
+
+        Ok(transfer_id_str)
+    }
+
+    pub async fn list_incoming_offers(&self) -> Vec<IncomingFriendOffer> {
+        self.inner
+            .pending_friend_offers
+            .read()
+            .await
+            .values()
+            .map(|o| o.info.clone())
+            .collect()
+    }
+
+    pub async fn respond_friend_offer(
+        &self,
+        offer_id: &str,
+        accept: bool,
+        dest_dir: Option<PathBuf>,
+        password: Option<String>,
+    ) -> Result<()> {
+        let pending = self
+            .inner
+            .pending_friend_offers
+            .write()
+            .await
+            .remove(offer_id)
+            .ok_or(CargaisonError::OfferNotFound)?;
+
+        let cfg = self.inner.config.read().await.clone();
+        let final_dest = dest_dir.unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+        let _ = pending.decision_tx.send(PendingFriendDecision {
+            accepted: accept,
+            dest_dir: Some(final_dest),
+            password,
+        });
+        Ok(())
+    }
+
+    pub async fn pause_transfer(&self, id: &str) -> Result<()> {
+        let mut guard = self.inner.active_transfers.write().await;
+        let ctrl = guard.get_mut(id).ok_or(CargaisonError::OfferNotFound)?;
+        if ctrl.snapshot.direction != TransferDirection::Receive && ctrl.resume_ticket.is_none() {
+            // Senders wait for reconnect; only receiver side pauses actively
+            return Err(CargaisonError::Protocol(
+                "Seul le récepteur peut mettre en pause le téléchargement".into(),
+            ));
+        }
+        ctrl.pause_requested = true;
+        ctrl.cancel_token.cancel();
+        Ok(())
+    }
+
+    pub async fn resume_transfer(&self, id: &str) -> Result<String> {
+        let (ticket, dest_dir, password) = {
+            let guard = self.inner.active_transfers.read().await;
+            let ctrl = guard.get(id).ok_or(CargaisonError::OfferNotFound)?;
+            if ctrl.snapshot.status != TransferStatus::Paused {
+                return Err(CargaisonError::Protocol(
+                    "Ce transfert n'est pas en pause".into(),
+                ));
+            }
+            (
+                ctrl.resume_ticket.clone(),
+                ctrl.resume_dest_dir.clone(),
+                ctrl.resume_password.clone(),
+            )
+        };
+        let ticket_str = ticket.ok_or_else(|| {
+            CargaisonError::Protocol("Reprise impossible sans ticket d'origine".into())
+        })?;
+        self.receive_from_ticket(ticket_str, dest_dir, password).await
+    }
+
+    pub async fn cancel_transfer(&self, id: &str) -> Result<()> {
+        let mut removed_offer_id: Option<[u8; 16]> = None;
+        let snapshot_copy = {
+            let mut guard = self.inner.active_transfers.write().await;
+            let ctrl = guard.get_mut(id).ok_or(CargaisonError::OfferNotFound)?;
+            ctrl.pause_requested = false;
+            ctrl.cancel_token.cancel();
+            if ctrl.is_ticket_offer {
+                if let Ok(u) = uuid::Uuid::parse_str(id) {
+                    removed_offer_id = Some(*u.as_bytes());
+                }
+            }
+            ctrl.snapshot.status = TransferStatus::Cancelled;
+            ctrl.snapshot.speed_bps = 0;
+            ctrl.snapshot.eta_seconds = None;
+            ctrl.snapshot.clone()
+        };
+
+        if let Some(oid) = removed_offer_id {
+            self.inner.offers.write().await.remove(&oid);
+        }
+
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::TransferUpdated(snapshot_copy));
+        Ok(())
+    }
+
+    pub async fn list_transfers(&self) -> Vec<TransferSnapshot> {
+        self.inner
+            .active_transfers
+            .read()
+            .await
+            .values()
+            .map(|c| c.snapshot.clone())
+            .collect()
+    }
+
+    pub fn list_history(&self) -> Result<Vec<HistoryRecord>> {
+        self.inner.store.load_history()
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.inner.store.clear_history()?;
+        let _ = self.inner.event_tx.send(CoreEvent::HistoryUpdated(vec![]));
+        Ok(())
+    }
+
+    pub fn list_friends(&self) -> Result<Vec<FriendEntry>> {
+        self.inner.store.load_friends()
+    }
+
+    pub fn add_friend(&self, friend_code: &str, alias_override: Option<String>) -> Result<Vec<FriendEntry>> {
+        let fc = FriendCode::decode(friend_code)?;
+        if fc.endpoint_id == self.inner.endpoint.id() {
+            return Err(CargaisonError::InvalidTicket(
+                "Tu ne peux pas t'ajouter toi-même".into(),
+            ));
+        }
+        let alias = alias_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fc.display_name);
+        let list = self
+            .inner
+            .store
+            .upsert_friend(fc.endpoint_id, alias, fc.relay_url)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendsUpdated(list.clone()));
+        Ok(list)
+    }
+
+    pub fn update_friend(
+        &self,
+        endpoint_id: &str,
+        alias: String,
+        auto_accept: bool,
+    ) -> Result<Vec<FriendEntry>> {
+        let mut friends = self.inner.store.load_friends()?;
+        let item = friends
+            .iter_mut()
+            .find(|f| f.endpoint_id == endpoint_id)
+            .ok_or(CargaisonError::OfferNotFound)?;
+        if !alias.trim().is_empty() {
+            item.alias = alias.trim().to_string();
+        }
+        item.auto_accept = auto_accept;
+        self.inner.store.save_friends(&friends)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendsUpdated(friends.clone()));
+        Ok(friends)
+    }
+
+    pub fn remove_friend(&self, endpoint_id: &str) -> Result<Vec<FriendEntry>> {
+        let mut friends = self.inner.store.load_friends()?;
+        friends.retain(|f| f.endpoint_id != endpoint_id);
+        self.inner.store.save_friends(&friends)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::FriendsUpdated(friends.clone()));
+        Ok(friends)
+    }
+
+    pub async fn ping_friend(&self, endpoint_id: &str) -> Result<u64> {
+        let eid = EndpointId::from_str(endpoint_id.trim())
+            .map_err(|e| CargaisonError::InvalidTicket(e.to_string()))?;
+        let friends = self.inner.store.load_friends()?;
+        let mut addr = EndpointAddr::new(eid);
+        if let Some(Some(r)) = friends
+            .iter()
+            .find(|f| f.endpoint_id == endpoint_id)
+            .map(|f| f.relay_url.as_ref())
+        {
+            if let Ok(url) = RelayUrl::from_str(r) {
+                addr = addr.with_relay_url(url);
+            }
+        }
+        let my_name = self.inner.config.read().await.display_name.clone();
+        let start = Instant::now();
+        let conn = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.inner.endpoint.connect(addr, CARGAISON_ALPN),
+        )
+        .await
+        .map_err(|_| CargaisonError::Network("Délai dépassé : ami hors ligne".into()))?
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| CargaisonError::Network(e.to_string()))?;
+        write_control(&mut send, &ControlMsg::Ping { sender_name: my_name }).await?;
+        let _ = read_control(&mut recv).await?;
+        let rtt = start.elapsed().as_millis() as u64;
+        conn.close(0u32.into(), b"ping done");
+        Ok(rtt)
+    }
+}
+
+async fn build_node_status(inner: &NodeInner) -> NodeStatus {
+    let addr = inner.endpoint.addr();
+    let relay_url = addr.relay_urls().next().map(|u| u.to_string());
+    let direct_addrs_count = addr.ip_addrs().count();
+    let cfg = inner.config.read().await;
+    NodeStatus {
+        online: !addr.is_empty(),
+        relay_connected: relay_url.is_some(),
+        relay_url,
+        direct_addrs_count,
+        mdns_enabled: cfg.enable_mdns,
+    }
+}
+
+async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> Result<()> {
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+    let first = read_control(&mut ctrl_recv).await?;
+
+    match first {
+        ControlMsg::Ping { .. } => {
+            let name = inner.config.read().await.display_name.clone();
+            write_control(&mut ctrl_send, &ControlMsg::Pong { display_name: name }).await?;
+            let _ = ctrl_send.finish();
+            Ok(())
+        }
+        ControlMsg::RequestOffer {
+            transfer_id,
+            receiver_name,
+        } => {
+            let offer = inner.offers.read().await.get(&transfer_id).cloned();
+            let Some(offer) = offer else {
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::Error {
+                        message: "Offre introuvable ou expirée".into(),
+                    },
+                )
+                .await?;
+                return Err(CargaisonError::OfferNotFound);
+            };
+
+            let my_name = inner.config.read().await.display_name.clone();
+            write_control(
+                &mut ctrl_send,
+                &ControlMsg::OfferMeta {
+                    transfer_id: offer.transfer_id,
+                    sender_name: my_name,
+                    manifest: offer.manifest.clone(),
+                    salt: offer.salt,
+                    requires_password: offer.requires_password,
+                    auth_challenge: offer.auth_challenge,
+                },
+            )
+            .await?;
+
+            if offer.requires_password {
+                match read_control(&mut ctrl_recv).await? {
+                    ControlMsg::AuthVerify { password_proof } => {
+                        let ok = verify_auth_proof(
+                            &offer.password_key,
+                            &offer.auth_challenge,
+                            &password_proof,
+                        );
+                        write_control(
+                            &mut ctrl_send,
+                            &ControlMsg::AuthResult {
+                                ok,
+                                error: if ok {
+                                    None
+                                } else {
+                                    Some("Mot de passe incorrect".into())
+                                },
+                            },
+                        )
+                        .await?;
+                        if !ok {
+                            return Err(CargaisonError::InvalidPassword);
+                        }
+                    }
+                    _ => return Err(CargaisonError::Protocol("AuthVerify attendu".into())),
+                }
+            }
+
+            let (stream_count, missing_plan) = match read_control(&mut ctrl_recv).await? {
+                ControlMsg::StartTransfer {
+                    stream_count,
+                    missing_plan,
+                } => (stream_count, missing_plan),
+                _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
+            };
+
+            let cfg = inner.config.read().await.clone();
+            let peer_display = if receiver_name.trim().is_empty() {
+                format_fingerprint(conn.remote_id().as_bytes())
+            } else {
+                receiver_name
+            };
+            let meter = Arc::new(LiveMeter::new(
+                offer.manifest.total_bytes,
+                0,
+                TransferStatus::Transferring,
+                peer_display,
+            ));
+            let _ticker = spawn_meter_ticker(
+                offer.transfer_id_str.clone(),
+                meter.clone(),
+                inner.active_transfers.clone(),
+                inner.event_tx.clone(),
+            );
+
+            let cipher = SessionCipher::new(offer.password_key);
+            let res = run_sender_data_phase(
+                conn,
+                ctrl_send,
+                ctrl_recv,
+                offer.transfer_id,
+                &offer.manifest,
+                &offer.source_paths,
+                cipher,
+                missing_plan,
+                stream_count.min(cfg.parallel_streams.max(1)),
+                meter.clone(),
+                offer.cancel_token.clone(),
+            )
+            .await;
+
+            finalize_transfer_state(inner, offer.transfer_id_str.clone(), res).await;
+            Ok(())
+        }
+        ControlMsg::FriendOffer {
+            sender_name,
+            transfer_id,
+            transfer_secret,
+            manifest,
+            salt,
+            requires_password,
+            auth_challenge,
+        } => {
+            let remote_id = conn.remote_id();
+            let remote_id_str = remote_id.to_string();
+            let friends = inner.store.load_friends()?;
+            let matched_friend = friends.iter().find(|f| f.endpoint_id == remote_id_str);
+            let display_sender = matched_friend
+                .map(|f| f.alias.clone())
+                .unwrap_or(sender_name);
+            let auto_accept = matched_friend.is_some_and(|f| f.auto_accept) && !requires_password;
+
+            let transfer_id_str = uuid::Uuid::from_bytes(transfer_id).to_string();
+            let cfg = inner.config.read().await.clone();
+
+            let decision = if auto_accept {
+                PendingFriendDecision {
+                    accepted: true,
+                    dest_dir: Some(PathBuf::from(&cfg.download_dir)),
+                    password: None,
+                }
+            } else {
+                let (decision_tx, decision_rx) = oneshot::channel();
+                let offer_info = IncomingFriendOffer {
+                    offer_id: transfer_id_str.clone(),
+                    sender_id: remote_id_str,
+                    sender_fingerprint: format_fingerprint(remote_id.as_bytes()),
+                    sender_name: display_sender.clone(),
+                    manifest: manifest.clone(),
+                    requires_password,
+                    received_at_unix: unix_now(),
+                };
+                inner.pending_friend_offers.write().await.insert(
+                    transfer_id_str.clone(),
+                    PendingFriendOffer {
+                        info: offer_info.clone(),
+                        transfer_id,
+                        transfer_secret,
+                        salt,
+                        auth_challenge,
+                        decision_tx,
+                    },
+                );
+                let _ = inner
+                    .event_tx
+                    .send(CoreEvent::IncomingFriendOffer(offer_info));
+
+                match decision_rx.await {
+                    Ok(d) => d,
+                    Err(_) => PendingFriendDecision {
+                        accepted: false,
+                        dest_dir: None,
+                        password: None,
+                    },
+                }
+            };
+
+            if !decision.accepted {
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::FriendDecision {
+                        accepted: false,
+                        password_proof: None,
+                        error: Some("Refusé par le destinataire".into()),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let clean_pwd = decision.password.as_deref().filter(|p| !p.is_empty());
+            if requires_password && clean_pwd.is_none() {
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::FriendDecision {
+                        accepted: false,
+                        password_proof: None,
+                        error: Some("Mot de passe requis".into()),
+                    },
+                )
+                .await?;
+                return Err(CargaisonError::InvalidPassword);
+            }
+
+            let key = derive_session_key(&transfer_secret, &salt, clean_pwd)?;
+            let proof = if requires_password {
+                Some(compute_auth_proof(&key, &auth_challenge))
+            } else {
+                None
+            };
+
+            write_control(
+                &mut ctrl_send,
+                &ControlMsg::FriendDecision {
+                    accepted: true,
+                    password_proof: proof,
+                    error: None,
+                },
+            )
+            .await?;
+
+            // Wait for sender confirmation if password was checked
+            if requires_password {
+                match read_control(&mut ctrl_recv).await? {
+                    ControlMsg::AuthResult { ok: true, .. } => {}
+                    ControlMsg::AuthResult { ok: false, error } => {
+                        return Err(CargaisonError::Protocol(
+                            error.unwrap_or_else(|| "Mot de passe incorrect".into()),
+                        ));
+                    }
+                    _ => return Err(CargaisonError::Protocol("AuthResult attendu".into())),
+                }
+            }
+
+            let dest_dir = decision
+                .dest_dir
+                .unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+            let cancel_token = CancellationToken::new();
+            let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+
+            let snap = TransferSnapshot {
+                id: transfer_id_str.clone(),
+                direction: TransferDirection::Receive,
+                status: TransferStatus::Transferring,
+                peer_name: display_sender.clone(),
+                display_name: manifest.display_name.clone(),
+                total_files: manifest.total_files,
+                completed_files: 0,
+                total_bytes: manifest.total_bytes,
+                transferred_bytes: 0,
+                speed_bps: 0,
+                speed_history: vec![],
+                eta_seconds: None,
+                connection_kind: detect_connection_kind(&conn),
+                chunk_size,
+                active_streams: cfg.parallel_streams,
+                encrypted_password: requires_password,
+                verified_blake3: false,
+                dest_path: Some(dest_dir.to_string_lossy().into_owned()),
+                ticket: None,
+                error: None,
+            };
+
+            inner.active_transfers.write().await.insert(
+                transfer_id_str.clone(),
+                ActiveTransferControl {
+                    snapshot: snap.clone(),
+                    cancel_token: cancel_token.clone(),
+                    pause_requested: false,
+                    resume_ticket: None,
+                    resume_dest_dir: Some(dest_dir.clone()),
+                    resume_password: decision.password.clone(),
+                    is_ticket_offer: false,
+                },
+            );
+            let _ = inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+
+            let meter = Arc::new(LiveMeter::new(
+                manifest.total_bytes,
+                0,
+                TransferStatus::Transferring,
+                display_sender,
+            ));
+            let _ticker = spawn_meter_ticker(
+                transfer_id_str.clone(),
+                meter.clone(),
+                inner.active_transfers.clone(),
+                inner.event_tx.clone(),
+            );
+
+            let cipher = SessionCipher::new(key);
+            let res = run_receiver_data_phase(
+                conn,
+                ctrl_send,
+                ctrl_recv,
+                transfer_id,
+                &manifest,
+                &dest_dir,
+                cipher,
+                cfg.parallel_streams,
+                meter,
+                cancel_token,
+            )
+            .await;
+
+            if matches!(res, Err(CargaisonError::Cancelled)) {
+                let paused = inner
+                    .active_transfers
+                    .read()
+                    .await
+                    .get(&transfer_id_str)
+                    .is_some_and(|c| c.pause_requested);
+                if !paused {
+                    cleanup_incomplete_files(&manifest, &dest_dir);
+                }
+            }
+
+            finalize_transfer_state(inner, transfer_id_str, res.map(Some)).await;
+            Ok(())
+        }
+        _ => Err(CargaisonError::Protocol("Message initial non supporté".into())),
+    }
+}
+
+async fn execute_ticket_receive(
+    inner: Arc<NodeInner>,
+    ticket: TransferTicket,
+    dest_dir: PathBuf,
+    password: Option<String>,
+    cancel_token: CancellationToken,
+) -> Result<Option<PathBuf>> {
+    let conn = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
+        res = inner.endpoint.connect(ticket.endpoint_addr.clone(), CARGAISON_ALPN) => {
+            res.map_err(|e| CargaisonError::Network(e.to_string()))?
+        }
+    };
+
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+    let cfg = inner.config.read().await.clone();
+    write_control(
+        &mut ctrl_send,
+        &ControlMsg::RequestOffer {
+            transfer_id: ticket.transfer_id,
+            receiver_name: cfg.display_name.clone(),
+        },
+    )
+    .await?;
+
+    let (sender_name, manifest, salt, requires_password, auth_challenge) =
+        match read_control(&mut ctrl_recv).await? {
+            ControlMsg::OfferMeta {
+                sender_name,
+                manifest,
+                salt,
+                requires_password,
+                auth_challenge,
+                ..
+            } => (
+                sender_name,
+                manifest,
+                salt,
+                requires_password,
+                auth_challenge,
+            ),
+            ControlMsg::Error { message } => return Err(CargaisonError::Protocol(message)),
+            _ => return Err(CargaisonError::Protocol("OfferMeta attendu".into())),
+        };
+
+    let key = derive_session_key(&ticket.transfer_secret, &salt, password.as_deref())?;
+
+    if requires_password {
+        let proof = compute_auth_proof(&key, &auth_challenge);
+        write_control(&mut ctrl_send, &ControlMsg::AuthVerify { password_proof: proof }).await?;
+        match read_control(&mut ctrl_recv).await? {
+            ControlMsg::AuthResult { ok: true, .. } => {}
+            ControlMsg::AuthResult { ok: false, .. } => return Err(CargaisonError::InvalidPassword),
+            _ => return Err(CargaisonError::Protocol("AuthResult attendu".into())),
+        }
+    }
+
+    let tid_str = uuid::Uuid::from_bytes(ticket.transfer_id).to_string();
+    let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+    {
+        let mut guard = inner.active_transfers.write().await;
+        if let Some(ctrl) = guard.get_mut(&tid_str) {
+            ctrl.snapshot.peer_name = sender_name.clone();
+            ctrl.snapshot.display_name = manifest.display_name.clone();
+            ctrl.snapshot.total_files = manifest.total_files;
+            ctrl.snapshot.total_bytes = manifest.total_bytes;
+            ctrl.snapshot.chunk_size = chunk_size;
+        }
+    }
+
+    let meter = Arc::new(LiveMeter::new(
+        manifest.total_bytes,
+        0,
+        TransferStatus::Transferring,
+        sender_name,
+    ));
+    let _ticker = spawn_meter_ticker(
+        tid_str.clone(),
+        meter.clone(),
+        inner.active_transfers.clone(),
+        inner.event_tx.clone(),
+    );
+
+    let cipher = SessionCipher::new(key);
+    let res = run_receiver_data_phase(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        ticket.transfer_id,
+        &manifest,
+        &dest_dir,
+        cipher,
+        cfg.parallel_streams,
+        meter,
+        cancel_token,
+    )
+    .await;
+
+    if matches!(res, Err(CargaisonError::Cancelled)) {
+        let paused = inner
+            .active_transfers
+            .read()
+            .await
+            .get(&tid_str)
+            .is_some_and(|c| c.pause_requested);
+        if !paused {
+            cleanup_incomplete_files(&manifest, &dest_dir);
+        }
+    }
+
+    res.map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_friend_send(
+    inner: Arc<NodeInner>,
+    addr: EndpointAddr,
+    transfer_id: [u8; 16],
+    transfer_secret: [u8; 32],
+    salt: [u8; 16],
+    auth_challenge: [u8; 32],
+    password_key: [u8; 32],
+    requires_password: bool,
+    manifest: crate::manifest::TransferManifest,
+    source_paths: Vec<PathBuf>,
+    cancel_token: CancellationToken,
+) -> Result<()> {
+    let conn = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
+        res = inner.endpoint.connect(addr, CARGAISON_ALPN) => {
+            res.map_err(|e| CargaisonError::Network(e.to_string()))?
+        }
+    };
+
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| CargaisonError::Network(e.to_string()))?;
+
+    let cfg = inner.config.read().await.clone();
+    let tid_str = uuid::Uuid::from_bytes(transfer_id).to_string();
+    {
+        let mut guard = inner.active_transfers.write().await;
+        if let Some(ctrl) = guard.get_mut(&tid_str) {
+            ctrl.snapshot.status = TransferStatus::WaitingAccept;
+            ctrl.snapshot.connection_kind = detect_connection_kind(&conn);
+            let _ = inner
+                .event_tx
+                .send(CoreEvent::TransferUpdated(ctrl.snapshot.clone()));
+        }
+    }
+
+    write_control(
+        &mut ctrl_send,
+        &ControlMsg::FriendOffer {
+            sender_name: cfg.display_name.clone(),
+            transfer_id,
+            transfer_secret,
+            manifest: manifest.clone(),
+            salt,
+            requires_password,
+            auth_challenge,
+        },
+    )
+    .await?;
+
+    let decision = tokio::select! {
+        _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
+        res = read_control(&mut ctrl_recv) => res?,
+    };
+
+    match decision {
+        ControlMsg::FriendDecision {
+            accepted: false, ..
+        } => return Err(CargaisonError::Rejected),
+        ControlMsg::FriendDecision {
+            accepted: true,
+            password_proof,
+            ..
+        } => {
+            if requires_password {
+                let ok = password_proof
+                    .is_some_and(|p| verify_auth_proof(&password_key, &auth_challenge, &p));
+                write_control(
+                    &mut ctrl_send,
+                    &ControlMsg::AuthResult {
+                        ok,
+                        error: if ok {
+                            None
+                        } else {
+                            Some("Mot de passe incorrect".into())
+                        },
+                    },
+                )
+                .await?;
+                if !ok {
+                    return Err(CargaisonError::InvalidPassword);
+                }
+            }
+        }
+        _ => return Err(CargaisonError::Protocol("FriendDecision attendu".into())),
+    }
+
+    let (stream_count, missing_plan) = match read_control(&mut ctrl_recv).await? {
+        ControlMsg::StartTransfer {
+            stream_count,
+            missing_plan,
+        } => (stream_count, missing_plan),
+        _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
+    };
+
+    let peer_name = {
+        let guard = inner.active_transfers.read().await;
+        guard
+            .get(&tid_str)
+            .map(|c| c.snapshot.peer_name.clone())
+            .unwrap_or_else(|| format_fingerprint(conn.remote_id().as_bytes()))
+    };
+
+    let meter = Arc::new(LiveMeter::new(
+        manifest.total_bytes,
+        0,
+        TransferStatus::Transferring,
+        peer_name,
+    ));
+    let _ticker = spawn_meter_ticker(
+        tid_str,
+        meter.clone(),
+        inner.active_transfers.clone(),
+        inner.event_tx.clone(),
+    );
+
+    let cipher = SessionCipher::new(password_key);
+    run_sender_data_phase(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        transfer_id,
+        &manifest,
+        &source_paths,
+        cipher,
+        missing_plan,
+        stream_count.min(cfg.parallel_streams.max(1)),
+        meter,
+        cancel_token,
+    )
+    .await
+}
+
+trait FinalOutcome {
+    fn dest_path(&self) -> Option<PathBuf>;
+}
+impl FinalOutcome for () {
+    fn dest_path(&self) -> Option<PathBuf> {
+        None
+    }
+}
+impl FinalOutcome for Option<PathBuf> {
+    fn dest_path(&self) -> Option<PathBuf> {
+        self.clone()
+    }
+}
+
+async fn finalize_transfer_state<T: FinalOutcome>(
+    inner: Arc<NodeInner>,
+    id: String,
+    res: Result<T>,
+) {
+    let maybe_record: Option<(TransferSnapshot, Option<HistoryRecord>)> = {
+        let mut guard = inner.active_transfers.write().await;
+        if let Some(ctrl) = guard.get_mut(&id) {
+            match &res {
+                Ok(out) => {
+                    ctrl.snapshot.status = TransferStatus::Completed;
+                    ctrl.snapshot.transferred_bytes = ctrl.snapshot.total_bytes;
+                    ctrl.snapshot.completed_files = ctrl.snapshot.total_files;
+                    ctrl.snapshot.verified_blake3 = true;
+                    ctrl.snapshot.eta_seconds = Some(0);
+                    if let Some(p) = out.dest_path() {
+                        ctrl.snapshot.dest_path = Some(p.to_string_lossy().into_owned());
+                    }
+                    let rec = HistoryRecord {
+                        id: ctrl.snapshot.id.clone(),
+                        direction: ctrl.snapshot.direction.clone(),
+                        peer_name: ctrl.snapshot.peer_name.clone(),
+                        display_name: ctrl.snapshot.display_name.clone(),
+                        total_bytes: ctrl.snapshot.total_bytes,
+                        total_files: ctrl.snapshot.total_files,
+                        avg_speed_bps: ctrl.snapshot.speed_bps,
+                        status: "completed".into(),
+                        dest_path: ctrl.snapshot.dest_path.clone(),
+                        finished_at_unix: unix_now(),
+                    };
+                    Some((ctrl.snapshot.clone(), Some(rec)))
+                }
+                Err(CargaisonError::Cancelled) if ctrl.pause_requested => {
+                    ctrl.snapshot.status = TransferStatus::Paused;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    Some((ctrl.snapshot.clone(), None))
+                }
+                Err(CargaisonError::Cancelled) => {
+                    ctrl.snapshot.status = TransferStatus::Cancelled;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    Some((ctrl.snapshot.clone(), None))
+                }
+                Err(e) => {
+                    ctrl.snapshot.status = TransferStatus::Failed;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    ctrl.snapshot.error = Some(e.to_string());
+                    let rec = HistoryRecord {
+                        id: ctrl.snapshot.id.clone(),
+                        direction: ctrl.snapshot.direction.clone(),
+                        peer_name: ctrl.snapshot.peer_name.clone(),
+                        display_name: ctrl.snapshot.display_name.clone(),
+                        total_bytes: ctrl.snapshot.total_bytes,
+                        total_files: ctrl.snapshot.total_files,
+                        avg_speed_bps: ctrl.snapshot.speed_bps,
+                        status: "failed".into(),
+                        dest_path: ctrl.snapshot.dest_path.clone(),
+                        finished_at_unix: unix_now(),
+                    };
+                    Some((ctrl.snapshot.clone(), Some(rec)))
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((snap, maybe_hist)) = maybe_record {
+        let _ = inner.event_tx.send(CoreEvent::TransferUpdated(snap));
+        if let Some(hist) = maybe_hist {
+            if let Ok(list) = inner.store.push_history(hist) {
+                let _ = inner.event_tx.send(CoreEvent::HistoryUpdated(list));
+            }
+        }
+    }
+}

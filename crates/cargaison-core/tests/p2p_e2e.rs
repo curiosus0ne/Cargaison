@@ -1,0 +1,299 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use cargaison_core::{
+    manifest::build_manifest,
+    resume::{preallocate_part_file, write_chunk_at, ResumeState},
+    CargaisonNode, CoreEvent, TransferStatus,
+};
+use rand::RngCore;
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+
+async fn wait_for_transfer_terminal(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    transfer_id: &str,
+    timeout_secs: u64,
+) -> TransferStatus {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("Timeout waiting for transfer {transfer_id}");
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(CoreEvent::TransferUpdated(snap))) if snap.id == transfer_id => {
+                if matches!(
+                    snap.status,
+                    TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+                ) {
+                    if let Some(err) = &snap.error {
+                        panic!("Transfer {transfer_id} ended with error: {err}");
+                    }
+                    return snap.status;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("Event channel closed unexpectedly"),
+            Err(_) => panic!("Timeout waiting for transfer {transfer_id}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_ticket_transfer_large_multichunk_file() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    // 12 MiB random binary file across multiple adaptive chunks and parallel QUIC streams
+    let src_file = src_dir.path().join("payload_12mb.bin");
+    let mut raw = vec![0u8; 12 * 1024 * 1024 + 137];
+    rand::thread_rng().fill_bytes(&mut raw);
+    std::fs::write(&src_file, &raw).unwrap();
+
+    let offer = node_a
+        .create_ticket_offer(vec![src_file.clone()], None, false)
+        .await
+        .unwrap();
+
+    let recv_id = node_b
+        .receive_from_ticket(offer.ticket.clone(), Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    let status_b = wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await;
+    let status_a = wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await;
+    assert_eq!(status_b, TransferStatus::Completed);
+    assert_eq!(status_a, TransferStatus::Completed);
+
+    let received = std::fs::read(dst_dir.path().join("payload_12mb.bin")).unwrap();
+    assert_eq!(received.len(), raw.len());
+    assert_eq!(blake3::hash(&received), blake3::hash(&raw));
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_folder_transfer_with_empty_dirs_and_password() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let project_root = src_dir.path().join("MonProjet");
+    std::fs::create_dir_all(project_root.join("sous/vide")).unwrap();
+    std::fs::create_dir_all(project_root.join("media")).unwrap();
+    let f1 = vec![0xABu8; 1_500_000];
+    let f2 = b"configuration json {}".to_vec();
+    std::fs::write(project_root.join("media/clip.dat"), &f1).unwrap();
+    std::fs::write(project_root.join("sous/config.json"), &f2).unwrap();
+    std::fs::write(project_root.join("zero.txt"), b"").unwrap();
+
+    let offer = node_a
+        .create_ticket_offer(
+            vec![project_root],
+            Some("SecretAmis2026!".into()),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Wrong password must fail cleanly
+    let bad_id = node_b
+        .receive_from_ticket(
+            offer.ticket.clone(),
+            Some(dst_dir.path().to_path_buf()),
+            Some("MauvaisMdp".into()),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx_b.recv()).await {
+            Ok(Some(CoreEvent::TransferUpdated(s))) if s.id == bad_id => {
+                if s.status == TransferStatus::Failed {
+                    break;
+                }
+                assert_ne!(s.status, TransferStatus::Completed);
+            }
+            Ok(Some(_)) => {}
+            _ => panic!("Expected wrong password failure"),
+        }
+    }
+
+    // Correct password succeeds and recreates full directory tree including empty dirs
+    let ok_id = node_b
+        .receive_from_ticket(
+            offer.ticket.clone(),
+            Some(dst_dir.path().to_path_buf()),
+            Some("SecretAmis2026!".into()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &ok_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await,
+        TransferStatus::Completed
+    );
+
+    let out_root = dst_dir.path().join("MonProjet");
+    assert!(out_root.join("sous/vide").is_dir());
+    assert_eq!(std::fs::read(out_root.join("media/clip.dat")).unwrap(), f1);
+    assert_eq!(std::fs::read(out_root.join("sous/config.json")).unwrap(), f2);
+    assert_eq!(std::fs::read(out_root.join("zero.txt")).unwrap().len(), 0);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_resume_after_partial_transfer() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    // 4 MiB file = 4 chunks of 1 MiB
+    let src_file = src_dir.path().join("resumable.bin");
+    let mut raw = vec![0u8; 4 * 1024 * 1024];
+    rand::thread_rng().fill_bytes(&mut raw);
+    std::fs::write(&src_file, &raw).unwrap();
+
+    let (manifest, _) = build_manifest(std::slice::from_ref(&src_file)).unwrap();
+    let entry = &manifest.files[0];
+
+    let offer = node_a
+        .create_ticket_offer(vec![src_file], None, false)
+        .await
+        .unwrap();
+    let tid = cargaison_core::TransferTicket::decode(&offer.ticket)
+        .unwrap()
+        .transfer_id;
+
+    // Pre-populate .part and .resume with chunks 0 and 1 already downloaded
+    let final_path = dst_dir.path().join("resumable.bin");
+    let part_path = ResumeState::part_path(&final_path);
+    let pf = preallocate_part_file(&part_path, entry.size_bytes).unwrap();
+    write_chunk_at(&pf, 0, &raw[0..1024 * 1024]).unwrap();
+    write_chunk_at(&pf, 1024 * 1024, &raw[1024 * 1024..2 * 1024 * 1024]).unwrap();
+    drop(pf);
+
+    let mut rs = ResumeState::new(tid, 0, entry.size_bytes, entry.chunk_size, entry.total_chunks);
+    rs.mark_done(0);
+    rs.mark_done(1);
+    rs.save_atomic(&final_path).unwrap();
+
+    let recv_id = node_b
+        .receive_from_ticket(offer.ticket.clone(), Some(dst_dir.path().to_path_buf()), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await,
+        TransferStatus::Completed
+    );
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await,
+        TransferStatus::Completed
+    );
+
+    assert_eq!(std::fs::read(&final_path).unwrap(), raw);
+    assert!(!part_path.exists());
+    assert!(!ResumeState::resume_path(&final_path).exists());
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_direct_friend_offer_and_accept() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+
+    let (node_a, mut rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let id_b = node_b.get_identity().await.unwrap();
+    node_a.add_friend(&id_b.friend_code, Some("MonAmiB".into())).unwrap();
+
+    let folder = src_dir.path().join("PhotosVacances");
+    std::fs::create_dir_all(&folder).unwrap();
+    let img = vec![0x42u8; 2_200_000];
+    std::fs::write(folder.join("plage.raw"), &img).unwrap();
+
+    let send_id = node_a
+        .send_to_friend_addr(node_b.endpoint_addr(), vec![folder], None)
+        .await
+        .unwrap();
+
+    // Wait for IncomingFriendOffer on node_b
+    let offer_id = loop {
+        match tokio::time::timeout(Duration::from_secs(10), rx_b.recv())
+            .await
+            .expect("timeout waiting friend offer")
+        {
+            Some(CoreEvent::IncomingFriendOffer(offer)) => {
+                assert_eq!(offer.manifest.display_name, "PhotosVacances");
+                break offer.offer_id;
+            }
+            Some(_) => {}
+            None => panic!("channel closed"),
+        }
+    };
+
+    node_b
+        .respond_friend_offer(&offer_id, true, Some(PathBuf::from(dst_dir.path())), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &send_id, 30).await,
+        TransferStatus::Completed
+    );
+
+    // Confirm receiver finished as well
+    let status_b = wait_for_transfer_terminal(&mut rx_b, &offer_id, 30).await;
+    assert_eq!(status_b, TransferStatus::Completed);
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("PhotosVacances/plage.raw")).unwrap(),
+        img
+    );
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
