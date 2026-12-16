@@ -179,12 +179,18 @@ export function App() {
           return copy;
         });
       }),
+      listen<string>("transfer-removed", (ev) => {
+        setTransfers((prev) => prev.filter((t) => t.id !== ev.payload));
+      }),
       listen<IncomingFriendOffer>("incoming-friend-offer", (ev) => {
         setIncomingOffers((prev) => {
           if (prev.some((o) => o.offer_id === ev.payload.offer_id)) return prev;
           return [ev.payload, ...prev];
         });
         notify(`${ev.payload.sender_name} souhaite t'envoyer des fichiers.`);
+      }),
+      listen<IncomingFriendOffer[]>("incoming-offers-updated", (ev) => {
+        setIncomingOffers(ev.payload);
       }),
       listen<HistoryRecord[]>("history-updated", (ev) => {
         setHistory(ev.payload);

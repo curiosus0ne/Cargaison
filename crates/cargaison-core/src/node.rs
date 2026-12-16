@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,8 @@ use crate::transfer::{
     cleanup_incomplete_files, detect_connection_kind, run_receiver_data_phase,
     run_sender_data_phase, spawn_meter_ticker, ActiveTransferControl, ConnectionKind,
     IncomingFriendOffer, LiveMeter, OfferCreated, OutgoingTicketOffer, PendingFriendDecision,
-    PendingFriendOffer, TransferSnapshot, TransferStatus,
+    PendingFriendOffer, TransferSnapshot, TransferStatus, CANCEL_REASON_DELETE_PARTIAL,
+    CANCEL_REASON_KEEP_PARTIAL, CANCEL_REASON_NONE,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +55,9 @@ pub struct NodeStatus {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum CoreEvent {
     TransferUpdated(TransferSnapshot),
+    TransferRemoved(String),
     IncomingFriendOffer(IncomingFriendOffer),
+    IncomingOffersUpdated(Vec<IncomingFriendOffer>),
     NodeStatusChanged(NodeStatus),
     HistoryUpdated(Vec<HistoryRecord>),
     FriendsUpdated(Vec<FriendEntry>),
@@ -363,11 +367,26 @@ impl CargaisonNode {
             error: None,
         };
 
+        let cancel_token = CancellationToken::new();
+        let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
+
+        supersede_duplicate_transfers(
+            &self.inner,
+            &transfer_id_str,
+            TransferDirection::Send,
+            &manifest.display_name,
+            manifest.total_bytes,
+            None,
+            Some("ticket"),
+        )
+        .await;
+
         self.inner.active_transfers.write().await.insert(
             transfer_id_str.clone(),
             ActiveTransferControl {
                 snapshot: snap.clone(),
                 cancel_token,
+                cancel_reason,
                 pause_requested: false,
                 resume_ticket: None,
                 resume_dest_dir: None,
@@ -411,6 +430,20 @@ impl CargaisonNode {
         }
 
         let cancel_token = CancellationToken::new();
+        let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
+        let target_dir_str = target_dir.to_string_lossy().into_owned();
+
+        supersede_duplicate_transfers(
+            &self.inner,
+            &transfer_id_str,
+            TransferDirection::Receive,
+            &ticket.display_name,
+            ticket.total_bytes,
+            Some(&target_dir_str),
+            None,
+        )
+        .await;
+
         let snap = TransferSnapshot {
             id: transfer_id_str.clone(),
             direction: TransferDirection::Receive,
@@ -431,7 +464,7 @@ impl CargaisonNode {
             encrypted_password: ticket.has_password,
             verified_blake3: false,
             resumable: true,
-            dest_path: Some(target_dir.to_string_lossy().into_owned()),
+            dest_path: Some(target_dir_str),
             ticket: Some(ticket_str.clone()),
             error: None,
         };
@@ -441,6 +474,7 @@ impl CargaisonNode {
             ActiveTransferControl {
                 snapshot: snap.clone(),
                 cancel_token: cancel_token.clone(),
+                cancel_reason: cancel_reason.clone(),
                 pause_requested: false,
                 resume_ticket: Some(ticket_str),
                 resume_dest_dir: Some(target_dir.clone()),
@@ -455,9 +489,16 @@ impl CargaisonNode {
         let inner = self.inner.clone();
         let tid_clone = transfer_id_str.clone();
         tokio::spawn(async move {
-            let res =
-                execute_ticket_receive(inner.clone(), ticket, target_dir, clean_pwd, cancel_token)
-                    .await;
+            let res = execute_ticket_receive_with_options(
+                inner.clone(),
+                ticket,
+                target_dir,
+                clean_pwd,
+                cancel_token,
+                cancel_reason,
+                false,
+            )
+            .await;
             finalize_transfer_state(inner, tid_clone, res).await;
         });
 
@@ -503,6 +544,18 @@ impl CargaisonNode {
         let cfg = self.inner.config.read().await.clone();
         let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
         let cancel_token = CancellationToken::new();
+        let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
+
+        supersede_duplicate_transfers(
+            &self.inner,
+            &transfer_id_str,
+            TransferDirection::Send,
+            &manifest.display_name,
+            manifest.total_bytes,
+            None,
+            Some(&friend_endpoint_id),
+        )
+        .await;
 
         let snap = TransferSnapshot {
             id: transfer_id_str.clone(),
@@ -534,6 +587,7 @@ impl CargaisonNode {
             ActiveTransferControl {
                 snapshot: snap.clone(),
                 cancel_token: cancel_token.clone(),
+                cancel_reason,
                 pause_requested: false,
                 resume_ticket: None,
                 resume_dest_dir: None,
@@ -616,6 +670,18 @@ impl CargaisonNode {
         let cfg = self.inner.config.read().await.clone();
         let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
         let cancel_token = CancellationToken::new();
+        let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
+
+        supersede_duplicate_transfers(
+            &self.inner,
+            &transfer_id_str,
+            TransferDirection::Send,
+            &manifest.display_name,
+            manifest.total_bytes,
+            None,
+            Some(&peer_label),
+        )
+        .await;
 
         let snap = TransferSnapshot {
             id: transfer_id_str.clone(),
@@ -647,6 +713,7 @@ impl CargaisonNode {
             ActiveTransferControl {
                 snapshot: snap.clone(),
                 cancel_token: cancel_token.clone(),
+                cancel_reason,
                 pause_requested: false,
                 resume_ticket: None,
                 resume_dest_dir: None,
@@ -714,13 +781,17 @@ impl CargaisonNode {
         dest_dir: Option<PathBuf>,
         password: Option<String>,
     ) -> Result<()> {
-        let pending = self
+        let (pending, remaining) = {
+            let mut guard = self.inner.pending_friend_offers.write().await;
+            let pending = guard.remove(offer_id).ok_or(CargaisonError::OfferNotFound)?;
+            let remaining: Vec<IncomingFriendOffer> =
+                guard.values().map(|o| o.info.clone()).collect();
+            (pending, remaining)
+        };
+        let _ = self
             .inner
-            .pending_friend_offers
-            .write()
-            .await
-            .remove(offer_id)
-            .ok_or(CargaisonError::OfferNotFound)?;
+            .event_tx
+            .send(CoreEvent::IncomingOffersUpdated(remaining));
 
         let cfg = self.inner.config.read().await.clone();
         let final_dest = dest_dir.unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
@@ -741,6 +812,8 @@ impl CargaisonNode {
                 "Seul le récepteur peut mettre en pause le téléchargement".into(),
             ));
         }
+        ctrl.cancel_reason
+            .store(CANCEL_REASON_KEEP_PARTIAL, Ordering::SeqCst);
         ctrl.pause_requested = true;
         ctrl.cancel_token.cancel();
         Ok(())
@@ -772,6 +845,15 @@ impl CargaisonNode {
             return self.receive_from_ticket(ticket_str, dest_dir, password).await;
         }
         if let (Some(fid), Some(p)) = (friend_id, paths) {
+            if self.inner.active_transfers.write().await.remove(id).is_some() {
+                if let Ok(u) = uuid::Uuid::parse_str(id) {
+                    self.inner.offers.write().await.remove(u.as_bytes());
+                }
+                let _ = self
+                    .inner
+                    .event_tx
+                    .send(CoreEvent::TransferRemoved(id.to_string()));
+            }
             return self.send_to_friend(fid, p, password).await;
         }
         Err(CargaisonError::Protocol(
@@ -780,32 +862,96 @@ impl CargaisonNode {
     }
 
     pub async fn cancel_transfer(&self, id: &str) -> Result<()> {
-        let mut removed_offer_id: Option<[u8; 16]> = None;
-        let snapshot_copy = {
-            let mut guard = self.inner.active_transfers.write().await;
-            let ctrl = guard.get_mut(id).ok_or(CargaisonError::OfferNotFound)?;
-            ctrl.pause_requested = false;
-            ctrl.cancel_token.cancel();
-            if ctrl.is_ticket_offer {
-                if let Ok(u) = uuid::Uuid::parse_str(id) {
-                    removed_offer_id = Some(*u.as_bytes());
-                }
-            }
-            ctrl.snapshot.status = TransferStatus::Cancelled;
-            ctrl.snapshot.speed_bps = 0;
-            ctrl.snapshot.eta_seconds = None;
-            ctrl.snapshot.clone()
-        };
+        let removed = self
+            .inner
+            .active_transfers
+            .write()
+            .await
+            .remove(id)
+            .ok_or(CargaisonError::OfferNotFound)?;
 
-        if let Some(oid) = removed_offer_id {
-            self.inner.offers.write().await.remove(&oid);
+        removed
+            .cancel_reason
+            .store(CANCEL_REASON_DELETE_PARTIAL, Ordering::SeqCst);
+        removed.cancel_token.cancel();
+
+        if removed.is_ticket_offer {
+            if let Ok(u) = uuid::Uuid::parse_str(id) {
+                self.inner.offers.write().await.remove(u.as_bytes());
+            }
         }
 
         let _ = self
             .inner
             .event_tx
-            .send(CoreEvent::TransferUpdated(snapshot_copy));
+            .send(CoreEvent::TransferRemoved(id.to_string()));
         Ok(())
+    }
+
+    pub async fn dismiss_transfer(&self, id: &str) -> Result<()> {
+        let can_remove = {
+            let mut guard = self.inner.active_transfers.write().await;
+            let Some(ctrl) = guard.get(id) else {
+                return Ok(());
+            };
+            if matches!(
+                ctrl.snapshot.status,
+                TransferStatus::WaitingPeer
+                    | TransferStatus::WaitingAccept
+                    | TransferStatus::Connecting
+                    | TransferStatus::Transferring
+                    | TransferStatus::Verifying
+            ) {
+                return Err(CargaisonError::Protocol(
+                    "Annule le transfert actif avant de le retirer".into(),
+                ));
+            }
+            guard.remove(id);
+            true
+        };
+        if can_remove {
+            if let Ok(u) = uuid::Uuid::parse_str(id) {
+                self.inner.offers.write().await.remove(u.as_bytes());
+            }
+            let _ = self
+                .inner
+                .event_tx
+                .send(CoreEvent::TransferRemoved(id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn clear_inactive_transfers(&self) -> Result<Vec<String>> {
+        let removed_ids: Vec<String> = {
+            let mut guard = self.inner.active_transfers.write().await;
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, c)| {
+                    matches!(
+                        c.snapshot.status,
+                        TransferStatus::Completed
+                            | TransferStatus::Failed
+                            | TransferStatus::Cancelled
+                    )
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &ids {
+                guard.remove(id);
+            }
+            ids
+        };
+
+        if !removed_ids.is_empty() {
+            let mut offers = self.inner.offers.write().await;
+            for id in &removed_ids {
+                if let Ok(u) = uuid::Uuid::parse_str(id) {
+                    offers.remove(u.as_bytes());
+                }
+                let _ = self.inner.event_tx.send(CoreEvent::TransferRemoved(id.clone()));
+            }
+        }
+        Ok(removed_ids)
     }
 
     pub async fn list_transfers(&self) -> Vec<TransferSnapshot> {
@@ -1049,6 +1195,107 @@ impl CargaisonNode {
         conn.close(0u32.into(), b"ping done");
         Ok(rtt)
     }
+}
+
+async fn supersede_duplicate_transfers(
+    inner: &NodeInner,
+    keep_id: &str,
+    direction: TransferDirection,
+    display_name: &str,
+    total_bytes: u64,
+    dest_path: Option<&str>,
+    peer_match: Option<&str>,
+) {
+    let mut removed_ids = Vec::new();
+    let mut had_running = false;
+    {
+        let mut guard = inner.active_transfers.write().await;
+        let matching_ids: Vec<String> = guard
+            .iter()
+            .filter(|(id, c)| {
+                if id.as_str() == keep_id
+                    || c.snapshot.direction != direction
+                    || c.snapshot.display_name != display_name
+                    || c.snapshot.total_bytes != total_bytes
+                {
+                    return false;
+                }
+                match direction {
+                    TransferDirection::Receive => {
+                        dest_path.is_none() || c.snapshot.dest_path.as_deref() == dest_path
+                    }
+                    TransferDirection::Send => match peer_match {
+                        Some("ticket") => {
+                            c.is_ticket_offer
+                                && c.resume_friend_id.is_none()
+                                && c.snapshot.ticket.is_some()
+                        }
+                        Some(target_peer) => {
+                            c.resume_friend_id.as_deref() == Some(target_peer)
+                                || c.snapshot.peer_name == target_peer
+                        }
+                        None => false,
+                    },
+                }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for old_id in matching_ids {
+            if let Some(ctrl) = guard.remove(&old_id) {
+                let is_running = matches!(
+                    ctrl.snapshot.status,
+                    TransferStatus::WaitingPeer
+                        | TransferStatus::WaitingAccept
+                        | TransferStatus::Connecting
+                        | TransferStatus::Transferring
+                        | TransferStatus::Verifying
+                );
+                if is_running {
+                    ctrl.cancel_reason
+                        .store(CANCEL_REASON_KEEP_PARTIAL, Ordering::SeqCst);
+                    ctrl.cancel_token.cancel();
+                    had_running = true;
+                }
+                removed_ids.push(old_id);
+            }
+        }
+    }
+
+    if !removed_ids.is_empty() {
+        let mut offers = inner.offers.write().await;
+        for old_id in &removed_ids {
+            if let Ok(u) = uuid::Uuid::parse_str(old_id) {
+                offers.remove(u.as_bytes());
+            }
+            let _ = inner.event_tx.send(CoreEvent::TransferRemoved(old_id.clone()));
+        }
+    }
+
+    if had_running {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn should_cleanup_partial(
+    inner: &NodeInner,
+    cancel_reason: &AtomicU8,
+    transfer_id_str: &str,
+    display_name: &str,
+    dest_dir: &Path,
+) -> bool {
+    if cancel_reason.load(Ordering::SeqCst) != CANCEL_REASON_DELETE_PARTIAL {
+        return false;
+    }
+    let dest_str = dest_dir.to_string_lossy();
+    let guard = inner.active_transfers.read().await;
+    let another_active = guard.iter().any(|(id, c)| {
+        id != transfer_id_str
+            && c.snapshot.direction == TransferDirection::Receive
+            && c.snapshot.display_name == display_name
+            && c.snapshot.dest_path.as_deref() == Some(dest_str.as_ref())
+    });
+    !another_active
 }
 
 async fn resolve_friend_addr(
@@ -1374,20 +1621,51 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     requires_password,
                     received_at_unix: unix_now(),
                 };
-                inner.pending_friend_offers.write().await.insert(
-                    transfer_id_str.clone(),
-                    PendingFriendOffer {
-                        info: offer_info.clone(),
-                        transfer_id,
-                        transfer_secret,
-                        salt,
-                        auth_challenge,
-                        decision_tx,
-                    },
-                );
+                let (all_offers, replaced_txs) = {
+                    let mut guard = inner.pending_friend_offers.write().await;
+                    let dup_ids: Vec<String> = guard
+                        .iter()
+                        .filter(|(_, o)| {
+                            o.info.sender_id == offer_info.sender_id
+                                && o.info.manifest.display_name == offer_info.manifest.display_name
+                                && o.info.manifest.total_bytes == offer_info.manifest.total_bytes
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let mut txs = Vec::with_capacity(dup_ids.len());
+                    for k in dup_ids {
+                        if let Some(old) = guard.remove(&k) {
+                            txs.push(old.decision_tx);
+                        }
+                    }
+                    guard.insert(
+                        transfer_id_str.clone(),
+                        PendingFriendOffer {
+                            info: offer_info.clone(),
+                            transfer_id,
+                            transfer_secret,
+                            salt,
+                            auth_challenge,
+                            decision_tx,
+                        },
+                    );
+                    let list: Vec<IncomingFriendOffer> =
+                        guard.values().map(|o| o.info.clone()).collect();
+                    (list, txs)
+                };
+                for tx in replaced_txs {
+                    let _ = tx.send(PendingFriendDecision {
+                        accepted: false,
+                        dest_dir: None,
+                        password: None,
+                    });
+                }
                 let _ = inner
                     .event_tx
                     .send(CoreEvent::IncomingFriendOffer(offer_info));
+                let _ = inner
+                    .event_tx
+                    .send(CoreEvent::IncomingOffersUpdated(all_offers));
 
                 match decision_rx.await {
                     Ok(d) => d,
@@ -1459,8 +1737,21 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             let dest_dir = decision
                 .dest_dir
                 .unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
+            let dest_dir_str = dest_dir.to_string_lossy().into_owned();
             let cancel_token = CancellationToken::new();
+            let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
             let chunk_size = manifest.files.first().map(|f| f.chunk_size).unwrap_or(1_048_576);
+
+            supersede_duplicate_transfers(
+                &inner,
+                &transfer_id_str,
+                TransferDirection::Receive,
+                &manifest.display_name,
+                manifest.total_bytes,
+                Some(&dest_dir_str),
+                None,
+            )
+            .await;
 
             let mut resume_addr = EndpointAddr::new(remote_id)
                 .with_addrs(conn.paths().iter().map(|p| p.remote_addr().clone()));
@@ -1480,11 +1771,12 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             }
             .encode()
             .ok();
+            let resume_ticket_for_retry = resume_ticket.clone();
 
             let snap = TransferSnapshot {
                 id: transfer_id_str.clone(),
                 direction: TransferDirection::Receive,
-                status: TransferStatus::Transferring,
+                status: TransferStatus::Connecting,
                 peer_name: display_sender.clone(),
                 display_name: manifest.display_name.clone(),
                 total_files: manifest.total_files,
@@ -1501,7 +1793,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 encrypted_password: requires_password,
                 verified_blake3: false,
                 resumable: resume_ticket.is_some(),
-                dest_path: Some(dest_dir.to_string_lossy().into_owned()),
+                dest_path: Some(dest_dir_str),
                 ticket: resume_ticket.clone(),
                 error: None,
             };
@@ -1511,6 +1803,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 ActiveTransferControl {
                     snapshot: snap.clone(),
                     cancel_token: cancel_token.clone(),
+                    cancel_reason: cancel_reason.clone(),
                     pause_requested: false,
                     resume_ticket,
                     resume_dest_dir: Some(dest_dir.clone()),
@@ -1525,7 +1818,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             let meter = Arc::new(LiveMeter::new(
                 manifest.total_bytes,
                 0,
-                TransferStatus::Transferring,
+                TransferStatus::Connecting,
                 display_sender,
             ));
             let _ticker = spawn_meter_ticker(
@@ -1536,7 +1829,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
             );
 
             let cipher = SessionCipher::new(key);
-            let res = run_receiver_data_phase(
+            let mut res = run_receiver_data_phase(
                 conn,
                 ctrl_send,
                 ctrl_recv,
@@ -1546,20 +1839,46 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 cipher,
                 cfg.parallel_streams,
                 meter,
-                cancel_token,
+                cancel_token.clone(),
             )
             .await;
 
-            if matches!(res, Err(CargaisonError::Cancelled)) {
-                let paused = inner
-                    .active_transfers
-                    .read()
-                    .await
-                    .get(&transfer_id_str)
-                    .is_some_and(|c| c.pause_requested);
-                if !paused {
-                    cleanup_incomplete_files(&manifest, &dest_dir);
+            if matches!(&res, Err(CargaisonError::Network(_))) && !cancel_token.is_cancelled() {
+                if let Some(rt_str) = resume_ticket_for_retry {
+                    if let Ok(rt) = TransferTicket::decode(&rt_str) {
+                        tracing::warn!(
+                            "Transient P2P error on friend transfer {transfer_id_str}; starting auto-reconnect"
+                        );
+                        res = execute_ticket_receive_with_options(
+                            inner.clone(),
+                            rt,
+                            dest_dir.clone(),
+                            decision.password.clone(),
+                            cancel_token.clone(),
+                            cancel_reason.clone(),
+                            true,
+                        )
+                        .await
+                        .and_then(|opt| {
+                            opt.ok_or_else(|| {
+                                CargaisonError::Protocol("Chemin de destination manquant".into())
+                            })
+                        });
+                    }
                 }
+            }
+
+            if matches!(res, Err(CargaisonError::Cancelled))
+                && should_cleanup_partial(
+                    &inner,
+                    &cancel_reason,
+                    &transfer_id_str,
+                    &manifest.display_name,
+                    &dest_dir,
+                )
+                .await
+            {
+                cleanup_incomplete_files(&manifest, &dest_dir);
             }
 
             finalize_transfer_state(inner, transfer_id_str, res.map(Some)).await;
@@ -1659,17 +1978,27 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
     }
 }
 
-async fn execute_ticket_receive(
+async fn execute_ticket_receive_with_options(
     inner: Arc<NodeInner>,
     ticket: TransferTicket,
     dest_dir: PathBuf,
     password: Option<String>,
     cancel_token: CancellationToken,
+    cancel_reason: Arc<AtomicU8>,
+    start_with_retry_delay: bool,
 ) -> Result<Option<PathBuf>> {
     const RETRY_DELAYS_SECS: &[u64] = &[3, 6, 12, 20, 30];
     let tid_str = uuid::Uuid::from_bytes(ticket.transfer_id).to_string();
 
-    for (attempt, delay) in std::iter::once(&0u64).chain(RETRY_DELAYS_SECS.iter()).enumerate() {
+    let mut attempts: Vec<(usize, u64)> = Vec::with_capacity(RETRY_DELAYS_SECS.len() + 1);
+    if !start_with_retry_delay {
+        attempts.push((0, 0));
+    }
+    for (i, d) in RETRY_DELAYS_SECS.iter().enumerate() {
+        attempts.push((i + 1, *d));
+    }
+
+    for (attempt, delay) in attempts {
         if attempt > 0 {
             let msg = format!(
                 "Reconnexion automatique dans {delay}s (tentative {attempt}/{})…",
@@ -1689,7 +2018,7 @@ async fn execute_ticket_receive(
             }
             tokio::select! {
                 _ = cancel_token.cancelled() => return Err(CargaisonError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_secs(*delay)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
             {
                 let mut guard = inner.active_transfers.write().await;
@@ -1705,6 +2034,7 @@ async fn execute_ticket_receive(
             dest_dir.clone(),
             password.clone(),
             cancel_token.clone(),
+            cancel_reason.clone(),
         )
         .await
         {
@@ -1772,6 +2102,7 @@ async fn execute_ticket_receive_once(
     dest_dir: PathBuf,
     password: Option<String>,
     cancel_token: CancellationToken,
+    cancel_reason: Arc<AtomicU8>,
 ) -> Result<Option<PathBuf>> {
     let conn = connect_with_alpn_fallback(&inner.endpoint, ticket.endpoint_addr.clone(), &cancel_token)
         .await?;
@@ -1839,7 +2170,7 @@ async fn execute_ticket_receive_once(
     let meter = Arc::new(LiveMeter::new(
         manifest.total_bytes,
         0,
-        TransferStatus::Transferring,
+        TransferStatus::Connecting,
         sender_name,
     ));
     let _ticker = spawn_meter_ticker(
@@ -1864,16 +2195,17 @@ async fn execute_ticket_receive_once(
     )
     .await;
 
-    if matches!(res, Err(CargaisonError::Cancelled)) {
-        let paused = inner
-            .active_transfers
-            .read()
-            .await
-            .get(&tid_str)
-            .is_some_and(|c| c.pause_requested);
-        if !paused {
-            cleanup_incomplete_files(&manifest, &dest_dir);
-        }
+    if matches!(res, Err(CargaisonError::Cancelled))
+        && should_cleanup_partial(
+            &inner,
+            &cancel_reason,
+            &tid_str,
+            &manifest.display_name,
+            &dest_dir,
+        )
+        .await
+    {
+        cleanup_incomplete_files(&manifest, &dest_dir);
     }
 
     res.map(Some)

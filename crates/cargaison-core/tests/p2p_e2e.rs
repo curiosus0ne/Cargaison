@@ -711,3 +711,59 @@ async fn test_mutual_friend_request_accept_and_reverse_send() {
     node_a.shutdown().await;
     node_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_duplicate_transfer_supersedes_old_and_cancel_removes() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let dir_c = tempdir().unwrap();
+    let src_dir = tempdir().unwrap();
+
+    let (node_a, _rx_a) = CargaisonNode::start_local_for_test(dir_a.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_b, _rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
+        .await
+        .unwrap();
+    let (node_c, _rx_c) = CargaisonNode::start_local_for_test(dir_c.path().to_path_buf())
+        .await
+        .unwrap();
+
+    let file = src_dir.path().join("shared_rom.nup");
+    std::fs::write(&file, vec![0x77u8; 64 * 1024]).unwrap();
+
+    // 1. Creating a second ticket offer for the same file supersedes the first one (only 1 card)
+    let offer1 = node_a
+        .create_ticket_offer(vec![file.clone()], None, false)
+        .await
+        .unwrap();
+    let offer2 = node_a
+        .create_ticket_offer(vec![file.clone()], None, false)
+        .await
+        .unwrap();
+    assert_ne!(offer1.transfer_id, offer2.transfer_id);
+
+    let list = node_a.list_transfers().await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, offer2.transfer_id);
+
+    // 2. Cancelling removes it cleanly from list_transfers
+    node_a.cancel_transfer(&offer2.transfer_id).await.unwrap();
+    assert!(node_a.list_transfers().await.is_empty());
+
+    // 3. Sending the same file to TWO different friends keeps both sessions distinct
+    let send_b = node_a
+        .send_to_friend_addr(node_b.endpoint_addr(), vec![file.clone()], None)
+        .await
+        .unwrap();
+    let send_c = node_a
+        .send_to_friend_addr(node_c.endpoint_addr(), vec![file], None)
+        .await
+        .unwrap();
+    assert_ne!(send_b, send_c);
+    assert_eq!(node_a.list_transfers().await.len(), 2);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+}

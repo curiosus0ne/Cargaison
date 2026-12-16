@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,9 +123,14 @@ pub struct PendingFriendOffer {
     pub decision_tx: oneshot::Sender<PendingFriendDecision>,
 }
 
+pub const CANCEL_REASON_NONE: u8 = 0;
+pub const CANCEL_REASON_KEEP_PARTIAL: u8 = 1;
+pub const CANCEL_REASON_DELETE_PARTIAL: u8 = 2;
+
 pub struct ActiveTransferControl {
     pub snapshot: TransferSnapshot,
     pub cancel_token: CancellationToken,
+    pub cancel_reason: Arc<AtomicU8>,
     pub pause_requested: bool,
     pub resume_ticket: Option<String>,
     pub resume_dest_dir: Option<PathBuf>,
@@ -788,24 +793,37 @@ pub async fn run_receiver_data_phase(
     cancel: CancellationToken,
 ) -> Result<PathBuf> {
     let verify_mode = detect_verify_mode(&conn);
+    meter.set_status(TransferStatus::Connecting).await;
+    meter.set_connection_kind(detect_connection_kind(&conn)).await;
 
-    let (targets, missing_plan, already_bytes, total_missing_chunks) =
-        match prepare_receiver_targets(transfer_id, manifest, dest_dir) {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                let reason = format!(
-                    "Erreur disque chez le destinataire (espace insuffisant ?) : {e}"
-                );
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(800),
-                    write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
-                )
-                .await;
-                let _ = ctrl_send.finish();
-                let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
-                return Err(e);
-            }
-        };
+    let manifest_prep = manifest.clone();
+    let dest_prep = dest_dir.to_path_buf();
+    let prep_res = tokio::task::spawn_blocking(move || {
+        prepare_receiver_targets(transfer_id, &manifest_prep, &dest_prep)
+    })
+    .await
+    .map_err(|e| CargaisonError::Protocol(format!("Prep panic: {e}")))?;
+
+    let (targets, missing_plan, already_bytes, total_missing_chunks) = match prep_res {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let reason = format!(
+                "Erreur disque chez le destinataire (espace insuffisant ?) : {e}"
+            );
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+            return Err(e);
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return Err(CargaisonError::Cancelled);
+    }
 
     let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
         VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),

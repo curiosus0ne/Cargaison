@@ -183,6 +183,26 @@ async fn cancel_transfer(state: State<'_, AppState>, id: String) -> Result<(), S
 }
 
 #[tauri::command]
+async fn dismiss_transfer(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .node()
+        .await?
+        .dismiss_transfer(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_inactive_transfers(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    state
+        .node()
+        .await?
+        .clear_inactive_transfers()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferSnapshot>, String> {
     Ok(state.node().await?.list_transfers().await)
 }
@@ -414,6 +434,11 @@ fn spawn_event_bridge(
                             .show();
                     }
                 }
+                CoreEvent::TransferRemoved(id) => {
+                    active_ids.remove(id);
+                    keep_awake.set_active(!active_ids.is_empty());
+                    let _ = app.emit("transfer-removed", id);
+                }
                 CoreEvent::IncomingFriendOffer(offer) => {
                     let _ = app.emit("incoming-friend-offer", offer);
                     let _ = app
@@ -425,6 +450,9 @@ fn spawn_event_bridge(
                             offer.manifest.display_name, offer.manifest.total_files
                         ))
                         .show();
+                }
+                CoreEvent::IncomingOffersUpdated(offers) => {
+                    let _ = app.emit("incoming-offers-updated", offers);
                 }
                 CoreEvent::NodeStatusChanged(status) => {
                     let _ = app.emit("node-status-changed", status);
@@ -584,6 +612,8 @@ pub fn run() {
             pause_transfer,
             resume_transfer,
             cancel_transfer,
+            dismiss_transfer,
+            clear_inactive_transfers,
             list_transfers,
             list_history,
             clear_history,

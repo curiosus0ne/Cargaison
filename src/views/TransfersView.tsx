@@ -49,10 +49,27 @@ export function TransfersView({
   onNotify,
 }: TransfersViewProps) {
   const sortedTransfers = [...transfers].sort((a, b) => {
-    const activeA = a.status === "transferring" || a.status === "connecting" ? 0 : 1;
-    const activeB = b.status === "transferring" || b.status === "connecting" ? 0 : 1;
-    return activeA - activeB;
+    const rank = (s: TransferStatus) => {
+      if (
+        s === "transferring" ||
+        s === "verifying" ||
+        s === "connecting" ||
+        s === "waiting_peer" ||
+        s === "waiting_accept"
+      ) {
+        return 0;
+      }
+      if (s === "paused") return 1;
+      if (s === "failed") return 2;
+      return 3;
+    };
+    return rank(a.status) - rank(b.status);
   });
+
+  const inactiveCount = transfers.filter(
+    (t) =>
+      t.status === "completed" || t.status === "failed" || t.status === "cancelled"
+  ).length;
 
   const handlePause = async (id: string) => {
     try {
@@ -81,6 +98,24 @@ export function TransfersView({
     }
   };
 
+  const handleDismiss = async (id: string) => {
+    try {
+      await api.dismissTransfer(id);
+      onRefresh();
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
+
+  const handleClearInactive = async () => {
+    try {
+      await api.clearInactiveTransfers();
+      onRefresh();
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
+
   const handleClearHistory = async () => {
     try {
       await api.clearHistory();
@@ -103,8 +138,20 @@ export function TransfersView({
 
       {/* Active & Recent Sessions */}
       <section className="space-y-3">
-        <div className="text-[13px] font-medium text-[#d0d6e0]">
-          Sessions ({sortedTransfers.length})
+        <div className="flex items-center justify-between">
+          <div className="text-[13px] font-medium text-[#d0d6e0]">
+            Sessions ({sortedTransfers.length})
+          </div>
+          {inactiveCount > 0 && (
+            <button
+              type="button"
+              onClick={handleClearInactive}
+              className="inline-flex items-center gap-1.5 text-[12px] text-[#8a8f98] hover:text-[#f7f8f8] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Nettoyer ({inactiveCount})</span>
+            </button>
+          )}
         </div>
 
         {sortedTransfers.length === 0 ? (
@@ -161,7 +208,9 @@ export function TransfersView({
                                   ? "bg-[#e5484d]/15 text-[#e5484d]"
                                   : t.status === "paused"
                                     ? "bg-[#f0a020]/15 text-[#f0a020]"
-                                    : "bg-[#5e6ad2]/15 text-[#828fff]"
+                                    : t.status === "cancelled"
+                                      ? "bg-[#18191a] text-[#8a8f98] border border-[#23252a]"
+                                      : "bg-[#5e6ad2]/15 text-[#828fff]"
                             }`}
                           >
                             {STATUS_LABEL[t.status]}
@@ -231,6 +280,17 @@ export function TransfersView({
                         >
                           <FolderOpen className="w-3.5 h-3.5 text-[#828fff]" />
                           <span>Ouvrir</span>
+                        </button>
+                      )}
+                      {!isRunning && (
+                        <button
+                          type="button"
+                          onClick={() => handleDismiss(t.id)}
+                          aria-label="Retirer de la liste"
+                          title="Retirer de la liste"
+                          className="inline-flex items-center justify-center rounded-md bg-[#18191a] hover:bg-[#191a1b] border border-[#34343a] p-1.5 text-[#8a8f98] hover:text-[#f7f8f8] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
@@ -305,7 +365,11 @@ export function TransfersView({
                   </div>
 
                   {t.error && (
-                    <div className="flex items-center gap-2 text-[12px] text-[#e5484d]">
+                    <div
+                      className={`flex items-center gap-2 text-[12px] ${
+                        t.status === "connecting" ? "text-[#f0a020]" : "text-[#e5484d]"
+                      }`}
+                    >
                       <AlertCircle className="w-4 h-4 shrink-0" />
                       <span>{t.error}</span>
                     </div>
