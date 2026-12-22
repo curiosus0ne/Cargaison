@@ -22,6 +22,9 @@ pub enum CargaisonError {
     #[error("Échec de vérification d'intégrité BLAKE3 pour {0}")]
     IntegrityMismatch(String),
 
+    #[error("Reprise invalide, nouvelle réception des fichiers concernés")]
+    RetryResume,
+
     #[error("Chemin de fichier invalide ou dangereux : {0}")]
     InvalidPath(String),
 

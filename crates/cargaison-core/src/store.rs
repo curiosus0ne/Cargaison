@@ -92,6 +92,8 @@ pub struct HistoryRecord {
     pub total_files: usize,
     pub avg_speed_bps: u64,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub dest_path: Option<String>,
     pub finished_at_unix: u64,
 }
@@ -421,6 +423,7 @@ mod tests {
             total_files: 1,
             avg_speed_bps: 50,
             status: "completed".into(),
+            error: None,
             dest_path: None,
             finished_at_unix: 1000,
         };
@@ -433,6 +436,7 @@ mod tests {
             total_files: 1,
             avg_speed_bps: 60,
             status: "failed".into(),
+            error: Some("Erreur disque".into()),
             dest_path: None,
             finished_at_unix: 2000,
         };
@@ -442,6 +446,7 @@ mod tests {
         let remaining = store.remove_history_item("tx-1", 1000).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "tx-2");
+        assert_eq!(remaining[0].error.as_deref(), Some("Erreur disque"));
     }
 
     #[test]

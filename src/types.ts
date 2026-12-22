@@ -147,6 +147,7 @@ export interface HistoryRecord {
   total_files: number;
   avg_speed_bps: number;
   status: string;
+  error?: string;
   dest_path: string | null;
   finished_at_unix: number;
 }

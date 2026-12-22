@@ -10,6 +10,8 @@ use iroh::endpoint::Connection;
 use iroh::TransportAddr;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::SessionCipher;
@@ -291,8 +293,7 @@ pub enum VerifyMode {
     /// ALPN v2: 2-level BLAKE3 chunk-Merkle root (`blake3(chunk_0_hash || ... || chunk_n_hash)`),
     /// computed in-flight in RAM during transfer (disk fallback on resumed chunks).
     StreamingChunkTree,
-    /// ALPN v3 (default): instant finalization — every chunk is already AEAD-authenticated
-    /// by XChaCha20-Poly1305 before being written to disk (0 extra disk reads, fresh or resumed).
+    /// Legacy v3 authenticates only newly received chunks.
     InstantAead,
 }
 
@@ -402,18 +403,7 @@ fn is_transient_fs_lock(e: &std::io::Error) -> bool {
 /// Renames a `.cargaison.part` file to its final name, retrying up to ~13.5s on
 /// transient Windows locks (e.g. Windows Defender / SearchIndexer scanning large files).
 fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        for attempt in 0..20 {
-            match std::fs::remove_file(to) {
-                Ok(()) => break,
-                Err(e) if attempt < 19 && is_transient_fs_lock(&e) => {
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-                Err(e) => return Err(CargaisonError::Io(e)),
-            }
-        }
-    }
-
+    // Keep an existing destination intact if replacement fails.
     for attempt in 0..40 {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
@@ -465,6 +455,17 @@ fn record_worker_result(
     }
 }
 
+// Keep Error frames readable by previous versions of the protocol.
+pub(crate) fn receiver_error(message: String) -> CargaisonError {
+    if message == CargaisonError::Paused.to_string() {
+        CargaisonError::Paused
+    } else if message == CargaisonError::Cancelled.to_string() {
+        CargaisonError::Cancelled
+    } else {
+        CargaisonError::Protocol(message)
+    }
+}
+
 /// Executes the sender-side parallel transfer loop after control negotiation (`StartTransfer`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sender_data_phase(
@@ -477,6 +478,7 @@ pub async fn run_sender_data_phase(
     cipher: SessionCipher,
     missing_plan: Vec<FileMissingPlan>,
     stream_count: u8,
+    sender_limit: u8,
     meter: Arc<LiveMeter>,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -516,19 +518,36 @@ pub async fn run_sender_data_phase(
     let already_done = manifest.total_bytes.saturating_sub(requested_bytes);
     meter.set_bytes(already_done);
 
-    let effective_streams = if jobs.is_empty() {
-        1
-    } else {
-        (stream_count as usize).clamp(1, 16).min(jobs.len())
-    };
+    let requested_streams = usize::from(stream_count.clamp(1, 16));
+    let effective_streams = requested_streams
+        .min(usize::from(sender_limit.max(1)))
+        .min(jobs.len().max(1));
     meter.set_active_streams(effective_streams as u8);
 
-    let opened_files: Arc<Vec<Arc<File>>> = Arc::new(
-        source_paths
-            .iter()
-            .map(|p| File::open(p).map(Arc::new))
-            .collect::<std::io::Result<Vec<_>>>()?,
-    );
+    let paths = source_paths.to_vec();
+    let entries = manifest.files.clone();
+    let sources = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut modified = Vec::with_capacity(paths.len());
+        for (path, entry) in paths.iter().zip(entries) {
+            let (file, meta) = File::open(path)
+                .and_then(|f| f.metadata().map(|m| (f, m)))
+                .map_err(|e| format!("Source inaccessible « {} » ({e})", entry.rel_path))?;
+            if !meta.is_file() || meta.len() != entry.size_bytes {
+                return Err(format!("Source modifiée « {} ». Relancez l'envoi.", entry.rel_path));
+            }
+            files.push(Arc::new(file));
+            modified.push(meta.modified().ok());
+        }
+        Ok((Arc::new(files), modified))
+    }).await.map_err(|e| CargaisonError::Protocol(e.to_string()))?;
+    let (opened_files, modified) = match sources {
+        Ok(value) => value,
+        Err(message) => {
+            notify_peer_error(&conn, &mut ctrl_send, &message).await;
+            return Err(CargaisonError::Protocol(message));
+        }
+    };
 
     let verify_mode = detect_verify_mode(&conn);
     let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
@@ -543,7 +562,7 @@ pub async fn run_sender_data_phase(
     let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
 
     let prep_workers = effective_streams.clamp(1, 8);
-    let mut prep_handles = Vec::with_capacity(prep_workers);
+    let mut workers = JoinSet::new();
     for _ in 0..prep_workers {
         let queue_c = queue.clone();
         let files_c = opened_files.clone();
@@ -553,7 +572,7 @@ pub async fn run_sender_data_phase(
         let tx_c = frame_tx.clone();
         let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
 
-        prep_handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 if cancel_c.is_cancelled() {
                     return Err(CargaisonError::Cancelled);
@@ -617,22 +636,28 @@ pub async fn run_sender_data_phase(
                 }
             }
             Ok::<(), CargaisonError>(())
-        }));
+        });
     }
     drop(frame_tx);
 
-    let mut handles = Vec::with_capacity(effective_streams);
-    for _ in 0..effective_streams {
+    // Older receivers wait for exactly the requested number of end markers.
+    // Only the locally configured number of streams may carry payload.
+    for index in 0..requested_streams {
         let conn_c = conn.clone();
         let rx_c = frame_rx.clone();
         let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
 
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let mut stream = tokio::select! {
                 _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
                 res = conn_c.open_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
             };
+
+            if index >= effective_streams {
+                write_stream_end(&mut stream).await?;
+                return stream.finish().map_err(|e| CargaisonError::Network(e.to_string()));
+            }
 
             loop {
                 if cancel_c.is_cancelled() {
@@ -664,15 +689,12 @@ pub async fn run_sender_data_phase(
                 .finish()
                 .map_err(|e| CargaisonError::Network(e.to_string()))?;
             Ok::<(), CargaisonError>(())
-        }));
+        });
     }
 
     let mut worker_err: Option<CargaisonError> = None;
-    for h in handles {
-        record_worker_result(h.await, &mut worker_err, &worker_cancel);
-    }
-    for h in prep_handles {
-        record_worker_result(h.await, &mut worker_err, &worker_cancel);
+    while let Some(result) = workers.join_next().await {
+        record_worker_result(result, &mut worker_err, &worker_cancel);
     }
 
     if let Some(err) = worker_err {
@@ -680,17 +702,20 @@ pub async fn run_sender_data_phase(
             return Err(CargaisonError::Cancelled);
         }
         if let CargaisonError::Network(ref msg) = err {
+            if let Ok(Ok(ControlMsg::Error { message })) =
+                tokio::time::timeout(Duration::from_secs(3), read_control(&mut ctrl_recv)).await
+            {
+                conn.close(0u32.into(), b"interrupted");
+                return Err(receiver_error(message));
+            }
             if msg.contains("stopped by peer") {
-                if let Ok(Ok(ControlMsg::Error { message })) =
-                    tokio::time::timeout(Duration::from_millis(800), read_control(&mut ctrl_recv))
-                        .await
-                {
-                    return Err(CargaisonError::Network(message));
-                }
                 return Err(CargaisonError::Network(
                     "Le destinataire a interrompu la réception (pause, mise en veille, erreur disque ou coupure réseau). La reprise conservera les blocs déjà reçus.".into(),
                 ));
             }
+        }
+        if matches!(err, CargaisonError::Io(_)) {
+            notify_peer_error(&conn, &mut ctrl_send, &format!("Lecture source impossible ({err})")).await;
         }
         return Err(err);
     }
@@ -748,6 +773,17 @@ pub async fn run_sender_data_phase(
         }
     };
 
+    for (idx, file) in opened_files.iter().enumerate() {
+        let entry = &manifest.files[idx];
+        let unchanged = file.metadata().is_ok_and(|m| {
+            m.len() == entry.size_bytes && m.modified().ok() == modified[idx]
+        });
+        if !unchanged {
+            let message = format!("Source modifiée « {} ». Relancez l'envoi.", entry.rel_path);
+            notify_peer_error(&conn, &mut ctrl_send, &message).await;
+            return Err(CargaisonError::Protocol(message));
+        }
+    }
     write_control(&mut ctrl_send, &ControlMsg::FileHashes { hashes }).await?;
     ctrl_send
         .finish()
@@ -765,6 +801,16 @@ pub async fn run_sender_data_phase(
             conn.close(0u32.into(), b"done");
             Ok(())
         }
+        ControlMsg::TransferComplete { verified: false, error: Some(reason) }
+            if reason == CargaisonError::RetryResume.to_string() =>
+        {
+            conn.close(0u32.into(), b"retry");
+            Err(CargaisonError::RetryResume)
+        }
+        ControlMsg::Error { message } => {
+            conn.close(0u32.into(), b"interrupted");
+            Err(receiver_error(message))
+        }
         ControlMsg::TransferComplete {
             verified: false,
             error,
@@ -777,18 +823,26 @@ pub async fn run_sender_data_phase(
     }
 }
 
+async fn notify_peer_error(conn: &Connection, send: &mut iroh::endpoint::SendStream, message: &str) {
+    let frame = ControlMsg::Error { message: message.to_owned() };
+    let _ = tokio::time::timeout(Duration::from_secs(2), write_control(send, &frame)).await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+}
+
 struct ReceiverFileTarget {
     final_path: PathBuf,
     part_path: PathBuf,
     part_file: Arc<File>,
     resume: Mutex<ResumeState>,
-    chunks_since_flush: AtomicU64,
+    remaining_chunks: AtomicU64,
 }
 
 fn prepare_receiver_targets(
     transfer_id: [u8; 16],
     manifest: &TransferManifest,
     dest_dir: &Path,
+    verify_mode: VerifyMode,
 ) -> Result<(Vec<ReceiverFileTarget>, Vec<FileMissingPlan>, u64, u64)> {
     std::fs::create_dir_all(dest_dir)?;
 
@@ -810,7 +864,7 @@ fn prepare_receiver_targets(
         }
 
         let part_path = ResumeState::part_path(&final_path);
-        let resume = ResumeState::load_or_new(
+        let mut resume = ResumeState::load_or_new(
             &final_path,
             transfer_id,
             &entry.rel_path,
@@ -819,6 +873,9 @@ fn prepare_receiver_targets(
             entry.chunk_size,
             entry.total_chunks,
         )?;
+        if verify_mode == VerifyMode::InstantAead {
+            resume.bitmap.fill(0);
+        }
         already_bytes = already_bytes.saturating_add(resume.completed_bytes());
 
         let ranges = resume.missing_ranges();
@@ -837,7 +894,7 @@ fn prepare_receiver_targets(
             part_path,
             part_file,
             resume: Mutex::new(resume),
-            chunks_since_flush: AtomicU64::new(0),
+            remaining_chunks: AtomicU64::new(missing_count),
         });
     }
 
@@ -857,6 +914,7 @@ pub async fn run_receiver_data_phase(
     stream_count: u8,
     meter: Arc<LiveMeter>,
     cancel: CancellationToken,
+    cancel_reason: Arc<AtomicU8>,
 ) -> Result<PathBuf> {
     let verify_mode = detect_verify_mode(&conn);
     meter.set_status(TransferStatus::Connecting).await;
@@ -865,7 +923,7 @@ pub async fn run_receiver_data_phase(
     let manifest_prep = manifest.clone();
     let dest_prep = dest_dir.to_path_buf();
     let prep_res = tokio::task::spawn_blocking(move || {
-        prepare_receiver_targets(transfer_id, &manifest_prep, &dest_prep)
+        prepare_receiver_targets(transfer_id, &manifest_prep, &dest_prep, verify_mode)
     })
     .await
     .map_err(|e| CargaisonError::Protocol(format!("Prep panic: {e}")))?;
@@ -873,23 +931,11 @@ pub async fn run_receiver_data_phase(
     let (targets, missing_plan, already_bytes, total_missing_chunks) = match prep_res {
         Ok(prepared) => prepared,
         Err(e) => {
-            let reason = format!(
-                "Erreur disque chez le destinataire (espace insuffisant ?) : {e}"
-            );
-            let _ = tokio::time::timeout(
-                Duration::from_millis(800),
-                write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
-            )
-            .await;
-            let _ = ctrl_send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+            let reason = format!("Préparation impossible chez le destinataire ({e})");
+            notify_peer_error(&conn, &mut ctrl_send, &reason).await;
             return Err(e);
         }
     };
-
-    if cancel.is_cancelled() {
-        return Err(CargaisonError::Cancelled);
-    }
 
     let chunk_hashes: Option<Arc<ChunkHashTable>> = match verify_mode {
         VerifyMode::StreamingChunkTree => Some(allocate_chunk_hash_table(manifest)),
@@ -942,15 +988,22 @@ pub async fn run_receiver_data_phase(
     let (frame_tx, frame_rx) = mpsc::channel::<(u32, u64, u32, Vec<u8>)>(frame_cap);
     let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
 
-    let mut reader_handles = Vec::with_capacity(effective_streams as usize);
+    let mut workers = JoinSet::new();
+    let remaining = Arc::new(AtomicU64::new(total_missing_chunks));
+    let all_received = CancellationToken::new();
+    let files = Arc::new(manifest.files.clone());
     for _ in 0..effective_streams {
         let conn_c = conn.clone();
         let cancel_c = worker_cancel.clone();
-        let manifest_files = manifest.files.clone();
+        let manifest_files = files.clone();
+        let remaining = remaining.clone();
+        let all_received = all_received.clone();
         let tx_c = frame_tx.clone();
 
-        reader_handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let mut recv = tokio::select! {
+                // Older senders may open fewer streams than requested.
+                _ = all_received.cancelled() => return Ok(()),
                 _ = cancel_c.cancelled() => return Err(CargaisonError::Cancelled),
                 res = conn_c.accept_uni() => res.map_err(|e| CargaisonError::Network(e.to_string()))?,
             };
@@ -995,30 +1048,32 @@ pub async fn run_receiver_data_phase(
                                 if res.is_err() {
                                     return Err(CargaisonError::Cancelled);
                                 }
+                                if remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                    all_received.cancel();
+                                }
                             }
                         }
                     }
                 }
             }
             Ok::<(), CargaisonError>(())
-        }));
+        });
     }
     drop(frame_tx);
 
     let write_workers = (effective_streams as usize).clamp(2, 8);
-    let mut writer_handles = Vec::with_capacity(write_workers);
     for _ in 0..write_workers {
         let rx_c = frame_rx.clone();
         let targets_c = targets.clone();
         let cipher_c = cipher.clone();
         let meter_c = meter.clone();
         let cancel_c = worker_cancel.clone();
-        let manifest_files = manifest.files.clone();
+        let manifest_files = files.clone();
         let chunk_hashes_c = chunk_hashes.clone();
         let ckpt_tx_c = ckpt_tx.clone();
         let compute_chunk_hash = verify_mode == VerifyMode::StreamingChunkTree;
 
-        writer_handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
                 if cancel_c.is_cancelled() {
                     return Err(CargaisonError::Cancelled);
@@ -1071,9 +1126,12 @@ pub async fn run_receiver_data_phase(
 
                 {
                     let mut rs = target.resume.lock().unwrap();
+                    if rs.is_done(chunk_index) {
+                        return Err(CargaisonError::Protocol("Bloc reçu en double".into()));
+                    }
                     rs.mark_done(chunk_index);
-                    let count = target.chunks_since_flush.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count.is_multiple_of(32) || rs.is_complete() {
+                    let left = target.remaining_chunks.fetch_sub(1, Ordering::Relaxed) - 1;
+                    if left.is_multiple_of(32) {
                         if let Ok(bytes) = rs.to_bytes() {
                             let _ = ckpt_tx_c.try_send((target.final_path.clone(), bytes));
                         }
@@ -1083,20 +1141,60 @@ pub async fn run_receiver_data_phase(
                 meter_c.add_bytes(plain_len as u64);
             }
             Ok::<(), CargaisonError>(())
-        }));
+        });
     }
 
-    let mut worker_err: Option<CargaisonError> = None;
-    for r in reader_handles {
-        record_worker_result(r.await, &mut worker_err, &worker_cancel);
+    // The control stream can report a source error before the first data
+    // stream opens. Keep a single read alive across all worker completions.
+    let mut control = Box::pin(read_control(&mut ctrl_recv));
+    let mut early_hashes = None;
+    let mut worker_err = None;
+    while !workers.is_empty() {
+        tokio::select! {
+            result = workers.join_next() => {
+                if let Some(result) = result {
+                    record_worker_result(result, &mut worker_err, &worker_cancel);
+                }
+            }
+            msg = &mut control, if early_hashes.is_none() && worker_err.is_none() => {
+                match msg {
+                    Ok(ControlMsg::FileHashes { hashes }) => early_hashes = Some(hashes),
+                    Ok(ControlMsg::Error { message }) => {
+                        worker_err = Some(CargaisonError::Protocol(message));
+                        conn.close(0u32.into(), b"source error");
+                    }
+                    Ok(_) => worker_err = Some(CargaisonError::Protocol("FileHashes attendu".into())),
+                    Err(e) => worker_err = Some(e),
+                }
+                if worker_err.is_some() {
+                    worker_cancel.cancel();
+                }
+            }
+        }
     }
-    for w in writer_handles {
-        record_worker_result(w.await, &mut worker_err, &worker_cancel);
+    if worker_err.is_none() && targets.iter().any(|t| !t.resume.lock().unwrap().is_complete()) {
+        worker_err = Some(CargaisonError::Network("Réception incomplète, blocs manquants".into()));
     }
     drop(ckpt_tx);
     let _ = ckpt_handle.await;
 
     if let Some(err) = worker_err {
+        let reason = if cancel.is_cancelled() {
+            if cancel_reason.load(Ordering::SeqCst) == CANCEL_REASON_KEEP_PARTIAL {
+                CargaisonError::Paused.to_string()
+            } else {
+                CargaisonError::Cancelled.to_string()
+            }
+        } else {
+            err.to_string()
+        };
+        // Notify the sender before slow checkpoint I/O can mask a user pause.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
+        )
+        .await;
+        let _ = ctrl_send.finish();
         let snapshots: Vec<(PathBuf, Vec<u8>)> = targets
             .iter()
             .filter_map(|t| {
@@ -1111,18 +1209,7 @@ pub async fn run_receiver_data_phase(
         })
         .await;
 
-        let reason = if cancel.is_cancelled() {
-            "Transfert mis en pause ou annulé par le destinataire.".to_string()
-        } else {
-            err.to_string()
-        };
-        let _ = tokio::time::timeout(
-            Duration::from_millis(800),
-            write_control(&mut ctrl_send, &ControlMsg::Error { message: reason }),
-        )
-        .await;
-        let _ = ctrl_send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
 
         return if cancel.is_cancelled() {
             Err(CargaisonError::Cancelled)
@@ -1135,33 +1222,25 @@ pub async fn run_receiver_data_phase(
     meter.set_verified_bytes(0);
     meter.set_completed_files(0);
 
-    if verify_mode == VerifyMode::InstantAead {
+    let remote_hashes_fut = async {
+        if let Some(hashes) = early_hashes {
+            return Ok(hashes);
+        }
         let msg = tokio::select! {
             _ = cancel.cancelled() => return Err(CargaisonError::Cancelled),
-            res = read_control(&mut ctrl_recv) => res?,
+            res = control => res?,
         };
         match msg {
-            ControlMsg::FileHashes { .. } => {
-                meter.set_verified_bytes(manifest.total_bytes);
-                meter.set_completed_files(manifest.total_files as u64);
-            }
-            ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
-            _ => return Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
+            ControlMsg::FileHashes { hashes } => Ok(hashes),
+            ControlMsg::Error { message } => Err(CargaisonError::Protocol(message)),
+            _ => Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
         }
+    };
+    if verify_mode == VerifyMode::InstantAead {
+        remote_hashes_fut.await?;
+        meter.set_verified_bytes(manifest.total_bytes);
+        meter.set_completed_files(manifest.total_files as u64);
     } else {
-        let cancel_remote = cancel.clone();
-        let remote_hashes_fut = async move {
-            let msg = tokio::select! {
-                _ = cancel_remote.cancelled() => return Err(CargaisonError::Cancelled),
-                res = read_control(&mut ctrl_recv) => res?,
-            };
-            match msg {
-                ControlMsg::FileHashes { hashes } => Ok(hashes),
-                ControlMsg::Error { message } => Err(CargaisonError::Network(message)),
-                _ => Err(CargaisonError::Protocol("Trame FileHashes attendue".into())),
-            }
-        };
-
         let targets_verify = targets.clone();
         let files_verify = manifest.files.clone();
         let table_verify = chunk_hashes.clone();
@@ -1230,7 +1309,8 @@ pub async fn run_receiver_data_phase(
         let verify_cmp_res: Result<()> = (|| {
             let hash_map: HashMap<u32, [u8; 32]> = remote_hashes.into_iter().collect();
             let local_map: HashMap<u32, [u8; 32]> = local_hashes.into_iter().collect();
-            for entry in &manifest.files {
+            let mut repair = false;
+            for (index, entry) in manifest.files.iter().enumerate() {
                 let expected = hash_map.get(&entry.index).ok_or_else(|| {
                     CargaisonError::Protocol(format!("Hash manquant pour {}", entry.rel_path))
                 })?;
@@ -1238,8 +1318,21 @@ pub async fn run_receiver_data_phase(
                     CargaisonError::Protocol(format!("Hash local manquant pour {}", entry.rel_path))
                 })?;
                 if actual != expected {
-                    return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
+                    // Never let a failed bitmap poison subsequent attempts.
+                    let checkpoint = ResumeState::resume_path(&targets[index].final_path);
+                    match std::fs::remove_file(checkpoint) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    if already_bytes == 0 {
+                        return Err(CargaisonError::IntegrityMismatch(entry.rel_path.clone()));
+                    }
+                    repair = true;
                 }
+            }
+            if repair {
+                return Err(CargaisonError::RetryResume);
             }
             Ok(())
         })();
@@ -1266,7 +1359,7 @@ pub async fn run_receiver_data_phase(
         CargaisonError::Protocol("Des descripteurs de fichiers sont encore ouverts".into())
     })?;
 
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let finalized = tokio::task::spawn_blocking(move || -> Result<()> {
         for target in final_targets {
             drop(target.part_file);
             rename_with_retry(&target.part_path, &target.final_path)?;
@@ -1278,21 +1371,27 @@ pub async fn run_receiver_data_phase(
         Ok(())
     })
     .await
-    .map_err(|e| CargaisonError::Protocol(format!("Rename panic: {e}")))??;
+    .map_err(|e| CargaisonError::Protocol(format!("Rename panic: {e}")))?;
+    if let Err(e) = finalized {
+        notify_peer_error(&conn, &mut ctrl_send, &format!("Finalisation impossible chez le destinataire ({e})")).await;
+        return Err(e);
+    }
 
-    write_control(
+    // At this point the verified files are already at their final paths.
+    // Losing the acknowledgement must not trigger a second download.
+    let ack = write_control(
         &mut ctrl_send,
         &ControlMsg::TransferComplete {
             verified: true,
             error: None,
         },
     )
-    .await?;
-    ctrl_send
-        .finish()
-        .map_err(|e| CargaisonError::Network(e.to_string()))?;
-
-    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+    .await;
+    if ack.is_ok() && ctrl_send.finish().is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+    } else {
+        tracing::warn!("Final acknowledgement lost after successful local verification");
+    }
 
     meter.set_verified_bytes(manifest.total_bytes);
     meter.set_status(TransferStatus::Completed).await;
@@ -1328,8 +1427,8 @@ pub fn spawn_meter_ticker(
     active_map: Arc<RwLock<HashMap<String, ActiveTransferControl>>>,
     event_tx: mpsc::UnboundedSender<crate::node::CoreEvent>,
     conn: Connection,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut prev_bytes = meter.transferred.load(Ordering::Relaxed);
         let mut last = Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_millis(150));
@@ -1399,12 +1498,21 @@ pub fn spawn_meter_ticker(
                 break;
             }
         }
-    })
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::ConnectionKind;
+
+    #[test]
+    fn failed_rename_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.txt");
+        std::fs::write(&dest, "previous").unwrap();
+        assert!(super::rename_with_retry(&dir.path().join("missing.part"), &dest).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+    }
 
     #[test]
     fn connection_kind_serializes_with_expected_ui_keys() {

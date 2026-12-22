@@ -378,7 +378,6 @@ impl CargaisonNode {
             error: None,
         };
 
-        let cancel_token = CancellationToken::new();
         let cancel_reason = Arc::new(AtomicU8::new(CANCEL_REASON_NONE));
 
         supersede_duplicate_transfers(
@@ -435,7 +434,7 @@ impl CargaisonNode {
         let target_dir = dest_dir.unwrap_or_else(|| PathBuf::from(&cfg.download_dir));
         let transfer_id_str = uuid::Uuid::from_bytes(ticket.transfer_id).to_string();
 
-        let clean_pwd = password.filter(|p| !p.is_empty());
+        let clean_pwd = password.filter(|p| ticket.has_password && !p.is_empty());
         if ticket.has_password && clean_pwd.is_none() {
             return Err(CargaisonError::InvalidPassword);
         }
@@ -480,7 +479,15 @@ impl CargaisonNode {
             error: None,
         };
 
-        self.inner.active_transfers.write().await.insert(
+        let mut active = self.inner.active_transfers.write().await;
+        if let Some(previous) = active.get(&transfer_id_str) {
+            if previous.snapshot.direction != TransferDirection::Receive
+                || !matches!(previous.snapshot.status, TransferStatus::Failed | TransferStatus::Paused)
+            {
+                return Err(CargaisonError::Protocol("Ce ticket est déjà utilisé".into()));
+            }
+        }
+        active.insert(
             transfer_id_str.clone(),
             ActiveTransferControl {
                 snapshot: snap.clone(),
@@ -495,6 +502,7 @@ impl CargaisonNode {
                 is_ticket_offer: false,
             },
         );
+        drop(active);
         let _ = self.inner.event_tx.send(CoreEvent::TransferUpdated(snap));
 
         let inner = self.inner.clone();
@@ -1548,7 +1556,15 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                     stream_count,
                     missing_plan,
                 } => (stream_count, missing_plan),
-                ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
+                ControlMsg::Error { message } => {
+                    conn.close(0u32.into(), b"receiver error");
+                    finalize_transfer_state(
+                        inner,
+                        offer.transfer_id_str.clone(),
+                        Err::<(), _>(crate::transfer::receiver_error(message)),
+                    ).await;
+                    return Ok(());
+                }
                 _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
             };
 
@@ -1592,7 +1608,8 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 &offer.source_paths,
                 cipher,
                 missing_plan,
-                stream_count.min(cfg.parallel_streams.max(1)),
+                stream_count,
+                cfg.parallel_streams,
                 meter.clone(),
                 offer.cancel_token.clone(),
             )
@@ -1708,7 +1725,7 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 return Ok(());
             }
 
-            let clean_pwd = decision.password.as_deref().filter(|p| !p.is_empty());
+            let clean_pwd = decision.password.as_deref().filter(|p| requires_password && !p.is_empty());
             if requires_password && clean_pwd.is_none() {
                 write_control(
                     &mut ctrl_send,
@@ -1859,10 +1876,14 @@ async fn handle_incoming_connection(inner: Arc<NodeInner>, conn: Connection) -> 
                 cfg.parallel_streams,
                 meter,
                 cancel_token.clone(),
+                cancel_reason.clone(),
             )
             .await;
 
-            if matches!(&res, Err(CargaisonError::Network(_))) && !cancel_token.is_cancelled() {
+            drop(_ticker);
+            if matches!(&res, Err(CargaisonError::Network(_) | CargaisonError::RetryResume))
+                && !cancel_token.is_cancelled()
+            {
                 if let Some(rt_str) = resume_ticket_for_retry {
                     if let Ok(rt) = TransferTicket::decode(&rt_str) {
                         tracing::warn!(
@@ -2058,6 +2079,11 @@ async fn execute_ticket_receive_with_options(
         .await
         {
             Ok(out) => return Ok(out),
+            Err(CargaisonError::RetryResume)
+                if !cancel_token.is_cancelled() && attempt < RETRY_DELAYS_SECS.len() =>
+            {
+                tracing::warn!("Invalid partial data on {tid_str}, retrying without stale blocks");
+            }
             Err(CargaisonError::Network(msg))
                 if !cancel_token.is_cancelled() && attempt < RETRY_DELAYS_SECS.len() =>
             {
@@ -2078,10 +2104,12 @@ async fn connect_with_alpn_fallback(
     prefer_blake3: bool,
     cancel: &CancellationToken,
 ) -> Result<Connection> {
+    // v2 authenticates new blocks in flight and compares resumed data with
+    // the source. v3 cannot verify any blocks inherited from a previous run.
     let alpns: &[&[u8]] = if prefer_blake3 {
-        &[CARGAISON_ALPN_V2, CARGAISON_ALPN]
+        &[CARGAISON_ALPN, CARGAISON_ALPN_V2]
     } else {
-        &[CARGAISON_ALPN_V3, CARGAISON_ALPN_V2, CARGAISON_ALPN]
+        &[CARGAISON_ALPN_V2, CARGAISON_ALPN]
     };
 
     for (idx, alpn) in alpns.iter().enumerate() {
@@ -2225,6 +2253,7 @@ async fn execute_ticket_receive_once(
         cfg.parallel_streams,
         meter,
         cancel_token,
+        cancel_reason.clone(),
     )
     .await;
 
@@ -2335,7 +2364,7 @@ async fn execute_friend_send(
             stream_count,
             missing_plan,
         } => (stream_count, missing_plan),
-        ControlMsg::Error { message } => return Err(CargaisonError::Network(message)),
+        ControlMsg::Error { message } => return Err(crate::transfer::receiver_error(message)),
         _ => return Err(CargaisonError::Protocol("StartTransfer attendu".into())),
     };
 
@@ -2371,7 +2400,8 @@ async fn execute_friend_send(
         &source_paths,
         cipher,
         missing_plan,
-        stream_count.min(cfg.parallel_streams.max(1)),
+        stream_count,
+        cfg.parallel_streams,
         meter,
         cancel_token,
     )
@@ -2403,6 +2433,7 @@ async fn finalize_transfer_state<T: FinalOutcome>(
             match &res {
                 Ok(out) => {
                     ctrl.snapshot.status = TransferStatus::Completed;
+                    ctrl.snapshot.error = None;
                     ctrl.snapshot.transferred_bytes = ctrl.snapshot.total_bytes;
                     ctrl.snapshot.verified_bytes = ctrl.snapshot.total_bytes;
                     ctrl.snapshot.completed_files = ctrl.snapshot.total_files;
@@ -2420,10 +2451,19 @@ async fn finalize_transfer_state<T: FinalOutcome>(
                         total_files: ctrl.snapshot.total_files,
                         avg_speed_bps: ctrl.snapshot.speed_bps,
                         status: "completed".into(),
+                        error: None,
                         dest_path: ctrl.snapshot.dest_path.clone(),
                         finished_at_unix: unix_now(),
                     };
                     Some((ctrl.snapshot.clone(), Some(rec)))
+                }
+                Err(CargaisonError::RetryResume | CargaisonError::Paused)
+                    if ctrl.snapshot.direction == TransferDirection::Send => {
+                    ctrl.snapshot.status = TransferStatus::WaitingPeer;
+                    ctrl.snapshot.speed_bps = 0;
+                    ctrl.snapshot.eta_seconds = None;
+                    ctrl.snapshot.error = res.as_ref().err().map(ToString::to_string);
+                    Some((ctrl.snapshot.clone(), None))
                 }
                 Err(CargaisonError::Cancelled) if ctrl.pause_requested => {
                     ctrl.snapshot.status = TransferStatus::Paused;
@@ -2451,6 +2491,7 @@ async fn finalize_transfer_state<T: FinalOutcome>(
                         total_files: ctrl.snapshot.total_files,
                         avg_speed_bps: ctrl.snapshot.speed_bps,
                         status: "failed".into(),
+                        error: ctrl.snapshot.error.clone(),
                         dest_path: ctrl.snapshot.dest_path.clone(),
                         finished_at_unix: unix_now(),
                     };

@@ -97,8 +97,8 @@ impl ResumeState {
                         && state.chunk_size == chunk_size
                         && state.total_chunks == total_chunks
                         && state.bitmap.len() == expected_bitmap_len
-                        && (state.transfer_id == transfer_id
-                            || (state.rel_path_hash == expected_digest && part_len_ok))
+                        && state.rel_path_hash == expected_digest
+                        && part_len_ok
                     {
                         let mut resumed = state;
                         resumed.transfer_id = transfer_id;
@@ -114,7 +114,7 @@ impl ResumeState {
                         && legacy.chunk_size == chunk_size
                         && legacy.total_chunks == total_chunks
                         && legacy.bitmap.len() == expected_bitmap_len
-                        && (legacy.transfer_id == transfer_id || part_len_ok)
+                        && part_len_ok
                     {
                         return Ok(Self {
                             magic: RESUME_MAGIC_V2,
@@ -379,6 +379,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(other.completed_bytes(), 0);
+
+        std::fs::write(&part, b"truncated").unwrap();
+        let truncated = ResumeState::load_or_new(
+            &target, [1u8; 16], "video.mp4", 0, 10 * 1024, 1024, 10,
+        ).unwrap();
+        assert_eq!(truncated.completed_bytes(), 0);
     }
 
     #[test]

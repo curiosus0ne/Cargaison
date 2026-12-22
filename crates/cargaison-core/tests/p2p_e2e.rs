@@ -42,6 +42,15 @@ async fn wait_for_transfer_terminal(
 
 #[tokio::test]
 async fn test_ticket_transfer_large_multichunk_file() {
+    transfer_multichunk(8).await;
+}
+
+#[tokio::test]
+async fn asymmetric_stream_limits() {
+    transfer_multichunk(2).await;
+}
+
+async fn transfer_multichunk(sender_limit: u8) {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let src_dir = tempdir().unwrap();
@@ -53,6 +62,10 @@ async fn test_ticket_transfer_large_multichunk_file() {
     let (node_b, mut rx_b) = CargaisonNode::start_local_for_test(dir_b.path().to_path_buf())
         .await
         .unwrap();
+
+    let mut cfg = node_a.get_config().await;
+    cfg.parallel_streams = sender_limit;
+    node_a.update_config(cfg).await.unwrap();
 
     // 12 MiB random binary file across multiple adaptive chunks and parallel QUIC streams
     let src_file = src_dir.path().join("payload_12mb.bin");
@@ -70,7 +83,7 @@ async fn test_ticket_transfer_large_multichunk_file() {
         .await
         .unwrap();
 
-    let status_b = wait_for_transfer_terminal(&mut rx_b, &recv_id, 30).await;
+    let status_b = wait_for_transfer_terminal(&mut rx_b, &recv_id, 15).await;
     let status_a = wait_for_transfer_terminal(&mut rx_a, &offer.transfer_id, 30).await;
     assert_eq!(status_b, TransferStatus::Completed);
     assert_eq!(status_a, TransferStatus::Completed);
@@ -81,6 +94,69 @@ async fn test_ticket_transfer_large_multichunk_file() {
 
     node_a.shutdown().await;
     node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_destination_is_reported_to_both_peers() {
+    let root = tempdir().unwrap();
+    let (a, mut sender) = CargaisonNode::start_local_for_test(root.path().join("a")).await.unwrap();
+    let (b, mut receiver) = CargaisonNode::start_local_for_test(root.path().join("b")).await.unwrap();
+    let src = root.path().join("payload.txt");
+    let dest = root.path().join("not-a-directory");
+    std::fs::write(&src, "payload").unwrap();
+    std::fs::write(&dest, "original").unwrap();
+    let offer = a.create_ticket_offer(vec![src], None, false).await.unwrap();
+    let id = b.receive_from_ticket(offer.ticket, Some(dest.clone()), None).await.unwrap();
+    for events in [&mut sender, &mut receiver] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = events.recv().await {
+                if let CoreEvent::TransferUpdated(s) = ev {
+                    if s.id == id && s.status == TransferStatus::Failed {
+                        assert!(s.error.unwrap().contains("os error"));
+                        return;
+                    }
+                    assert_ne!(s.status, TransferStatus::Completed);
+                }
+            }
+            panic!("channel closed");
+        }).await.unwrap();
+    }
+    assert_eq!(std::fs::read(dest).unwrap(), b"original");
+    assert!(a.list_history().unwrap()[0].error.is_some());
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn changed_source_fails_explicitly_without_overwriting_destination() {
+    let root = tempdir().unwrap();
+    let (a, _) = CargaisonNode::start_local_for_test(root.path().join("a")).await.unwrap();
+    let (b, mut events) = CargaisonNode::start_local_for_test(root.path().join("b")).await.unwrap();
+    let src = root.path().join("source.txt");
+    let dest = root.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let output = dest.join("source.txt");
+    std::fs::write(&output, "original").unwrap();
+    std::fs::write(&src, "abc").unwrap();
+    let offer = a.create_ticket_offer(vec![src.clone()], None, false).await.unwrap();
+    std::fs::write(src, "abcdef").unwrap();
+    let id = b.receive_from_ticket(offer.ticket.clone(), Some(dest.clone()), None).await.unwrap();
+    assert!(b.receive_from_ticket(offer.ticket, Some(dest), None).await.is_err());
+    let err = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(ev) = events.recv().await {
+            if let CoreEvent::TransferUpdated(s) = ev {
+                if s.id == id && s.status == TransferStatus::Failed {
+                    return s.error.unwrap();
+                }
+                assert_ne!(s.status, TransferStatus::Completed);
+            }
+        }
+        panic!("channel closed");
+    }).await.unwrap();
+    assert!(err.contains("source.txt"), "{err}");
+    assert_eq!(std::fs::read(output).unwrap(), b"original");
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test]
@@ -233,7 +309,7 @@ async fn test_resume_after_partial_transfer() {
         TransferStatus::Completed
     );
 
-    assert_eq!(std::fs::read(&final_path).unwrap(), raw);
+    assert_eq!(blake3::hash(&std::fs::read(&final_path).unwrap()), blake3::hash(&raw));
     assert!(!part_path.exists());
     assert!(!ResumeState::resume_path(&final_path).exists());
 
@@ -288,23 +364,10 @@ async fn test_direct_friend_offer_and_accept() {
         .await
         .unwrap();
 
-    // Wait until sender also completes (an earlier Failed event may have arrived during pause)
-    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let rem = deadline_a.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(rem, rx_a.recv())
-            .await
-            .expect("timeout waiting sender completion")
-        {
-            Some(CoreEvent::TransferUpdated(snap)) if snap.id == send_id => {
-                if snap.status == TransferStatus::Completed {
-                    break;
-                }
-            }
-            Some(_) => {}
-            None => panic!("channel closed"),
-        }
-    }
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &send_id, 30).await,
+        TransferStatus::Completed
+    );
 
     // Confirm receiver finished as well
     let status_b = wait_for_transfer_terminal(&mut rx_b, &offer_id, 30).await;
@@ -320,6 +383,15 @@ async fn test_direct_friend_offer_and_accept() {
 
 #[tokio::test]
 async fn test_resume_across_new_ticket_after_drop() {
+    resume_new_ticket(false).await;
+}
+
+#[tokio::test]
+async fn stale_partial_same_name_and_size() {
+    resume_new_ticket(true).await;
+}
+
+async fn resume_new_ticket(stale: bool) {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let src_dir = tempdir().unwrap();
@@ -363,6 +435,10 @@ async fn test_resume_across_new_ticket_after_drop() {
     old_rs.mark_done(1);
     old_rs.mark_done(2);
     old_rs.save_atomic(&final_path).unwrap();
+    if stale {
+        raw[0] ^= 1;
+        std::fs::write(&src_file, &raw).unwrap();
+    }
 
     // Brand-new ticket with a brand-new transfer_id must still resume from 3/5 chunks
     let offer = node_a
@@ -384,7 +460,7 @@ async fn test_resume_across_new_ticket_after_drop() {
         TransferStatus::Completed
     );
 
-    assert_eq!(std::fs::read(&final_path).unwrap(), raw);
+    assert_eq!(blake3::hash(&std::fs::read(&final_path).unwrap()), blake3::hash(&raw));
     assert!(!part_path.exists());
     assert!(!ResumeState::resume_path(&final_path).exists());
 
@@ -488,23 +564,11 @@ async fn test_friend_transfer_pause_and_resume() {
         );
     }
 
-    // Wait until sender also completes (an earlier Failed event may have arrived during pause)
-    let deadline_a = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let rem = deadline_a.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(rem, rx_a.recv())
-            .await
-            .expect("timeout waiting sender completion")
-        {
-            Some(CoreEvent::TransferUpdated(snap)) if snap.id == send_id => {
-                if snap.status == TransferStatus::Completed {
-                    break;
-                }
-            }
-            Some(_) => {}
-            None => panic!("channel closed"),
-        }
-    }
+    // A user-requested pause must never show up as a failed send.
+    assert_eq!(
+        wait_for_transfer_terminal(&mut rx_a, &send_id, 30).await,
+        TransferStatus::Completed
+    );
     assert_eq!(
         std::fs::read(dst_dir.path().join("friend_pause_resume.bin")).unwrap(),
         raw
@@ -769,7 +833,7 @@ async fn test_duplicate_transfer_supersedes_old_and_cancel_removes() {
 }
 
 #[tokio::test]
-async fn test_opt_in_blake3_disk_verification_v2() {
+async fn test_opt_in_blake3_disk_verification() {
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
     let src_dir = tempdir().unwrap();
